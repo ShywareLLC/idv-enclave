@@ -1011,9 +1011,19 @@ function sniContexts(spec) {
   });
 }
 
+// Oblivious HTTP (ohttp.cjs): sealed requests arrive at POST /ohttp and are
+// served by this same app on a listener only this machine can reach.
+const OHTTP_INNER_PORT = Number(process.env.OHTTP_INNER_PORT || 8444);
+
 async function start() {
   diditApiKey = await fetchDiditApiKey();
   console.log("Didit API key loaded via instance-principal auth (never logged).");
+
+  const ohttp = require("./ohttp.cjs");
+  const ohttpKey = await ohttp.deriveGatewayKey(PRIVATE_KEY_OBJ);
+  ohttp.installOhttpGateway(app, { key: ohttpKey, innerPort: OHTTP_INNER_PORT, express });
+  require("http").createServer(app).listen(OHTTP_INNER_PORT, "127.0.0.1");
+  console.log(`Oblivious HTTP key config ${ohttpKey.config.toString("hex")} (inner listener 127.0.0.1:${OHTTP_INNER_PORT})`);
 
   if (TLS_KEY && TLS_CERT && fs.existsSync(TLS_KEY) && fs.existsSync(TLS_CERT)) {
     const https = require("https");

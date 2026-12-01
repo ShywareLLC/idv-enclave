@@ -7,10 +7,11 @@
     "start": "node server.js"
   },
   "dependencies": {
-    "express": "^5.2.1",
+    "@hpke/core": "1.10.0",
     "better-sqlite3": "^12.4.1",
+    "express": "^5.2.1",
     "oci-common": "^2.109.0",
-    "oci-secrets": "^2.109.0",
-    "oci-objectstorage": "^2.109.0"
+    "oci-objectstorage": "^2.109.0",
+    "oci-secrets": "^2.109.0"
   }
 }
