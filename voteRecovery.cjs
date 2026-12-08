@@ -39,21 +39,8 @@ function installVoteRecovery({app,db,authorize,checkDiditSession,documentIdentit
   const keys=new Set(db.prepare('SELECT voter_pub_key FROM authorized_vote_devices WHERE poll_id=? AND identity_hash=?').all(poll,verified.hash).map(r=>r.voter_pub_key));
   for(const r of db.prepare('SELECT voter_pub_key FROM consumed_sessions WHERE session_id=? AND poll_id=?').all(enrollment,poll))keys.add(r.voter_pub_key);
   let matches=records.votes.filter(v=>[...keys].some(key=>ownerHash(key,poll)===v.voter_pub_key_hash));
-  if(matches.length===1)return matches[0].ballot_id;
-  const client=await getObjectStorageClient();const listing=await client.listObjects({namespaceName:namespace,bucketName:bucket,prefix:'attest-requests/',limit:1000});
-  const files=(listing.listObjects?.objects||[]).slice(-200);
-  for(let offset=0;offset<files.length;offset+=10){
-   const events=await Promise.all(files.slice(offset,offset+10).map(async object=>{
-    const response=await client.getObject({namespaceName:namespace,bucketName:bucket,objectName:object.name});
-    return JSON.parse((await streamBytes(response.value,65536)).toString('utf8'));
-   }));
-   for(const event of events){
-    if(event.outcome==='signed'&&event.poll_id===poll&&event.identityHash===verified.hash&&/^[0-9a-f]{64}$/.test(event.voter_pub_key||'')){
-     db.prepare('INSERT OR IGNORE INTO authorized_vote_devices(poll_id,identity_hash,voter_pub_key) VALUES (?,?,?)').run(poll,verified.hash,event.voter_pub_key);keys.add(event.voter_pub_key);
-    }
-   }
-  }
-  matches=records.votes.filter(v=>[...keys].some(key=>ownerHash(key,poll)===v.voter_pub_key_hash));
+  // The audit log no longer records which key a person was signed for, so
+  // these rows (kept only while the poll is open) are the only source.
   if(matches.length!==1)throw Error('Protected recovery linkage unavailable');return matches[0].ballot_id;
  }
  app.post('/recovery/vote/authorize',async(req,res)=>{

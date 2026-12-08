@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const { buildSeparatedRelease, signSeparatedRelease } = require('./separatedPublication.cjs');
+const { buildSeparatedRelease, signSeparatedRelease, deviceSigMessage } = require('./separatedPublication.cjs');
 const authority = crypto.generateKeyPairSync('ed25519');
 const device = crypto.generateKeyPairSync('ed25519');
 const voter = device.publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('hex');
@@ -17,7 +17,7 @@ function input(type,choices,nonce='a'.repeat(64),old) {
   idv_attestation_sig:crypto.sign(null,crypto.createHash('sha256').update(voter+'poll'+identity).digest(),authority.privateKey).toString('base64')};
  if(type===2)Object.assign(data,{submission_nonce:nonce,choices});
  else Object.assign(data,{new_submission_nonce:nonce,new_choices:choices,old_submission_id:old});
- data.voter_sig=crypto.sign(null,Buffer.from((type===6?'update:':'')+nonce+':poll'),device.privateKey).toString('base64');
+ data.voter_sig=crypto.sign(null,Buffer.from(deviceSigMessage(type,nonce,'poll',choices)),device.privateKey).toString('base64');
  return {type,data};
 }
 const build=(state,inputs)=>buildSeparatedRelease(state,inputs,authority.publicKey,{'1':beacon},100);
@@ -80,7 +80,7 @@ test('mixed cast/change/withdraw batch is atomic, retryable and reports the fail
   const envelope=input(type,choices,nonce,old),data=envelope.data;
   data.voter_pub_key=otherPub;data.identity_hash=otherIdentity;
   data.idv_attestation_sig=crypto.sign(null,crypto.createHash('sha256').update(otherPub+'poll'+otherIdentity).digest(),authority.privateKey).toString('base64');
-  data.voter_sig=crypto.sign(null,Buffer.from((type===6?'update:':'')+nonce+':poll'),other.privateKey).toString('base64');
+  data.voter_sig=crypto.sign(null,Buffer.from(deviceSigMessage(type,nonce,'poll',choices)),other.privateKey).toString('base64');
   return envelope;
  }
  const first=build(snapshot(),[input(2,['yes'])]);
@@ -98,4 +98,10 @@ test('mixed cast/change/withdraw batch is atomic, retryable and reports the fail
  const invalid=otherInput(2,['bad'],'4'.repeat(64));
  assert.throws(()=>build(snapshot(first.ballots,first.participants),[replace,invalid]),error=>error.submissionIndex===1);
  assert.deepEqual(first.ballots[0].choices,['yes']);
+});
+
+test('device signatures cover the choices in the same encoding as core ballotrules', () => {
+ assert.equal(deviceSigMessage(2, 'n1', 'poll', ['yes']), 'n1:poll:1|3:yes');
+ assert.equal(deviceSigMessage(6, 'n2', 'poll', []), 'update:n2:poll:0');
+ assert.equal(deviceSigMessage(6, 'n2', 'poll', ['a|b', 'été']), 'update:n2:poll:2|3:a|b|5:été');
 });

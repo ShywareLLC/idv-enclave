@@ -252,8 +252,10 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
     db.prepare("INSERT OR IGNORE INTO authorized_vote_devices(poll_id,identity_hash,voter_pub_key) VALUES (?,?,?)").run(poll_id, identityHash, voter_pub_key);
     const digest = crypto.createHash("sha256").update(Buffer.from(`${voter_pub_key}${poll_id}${identityHash}`, "utf8")).digest();
     const signature = crypto.sign(null, digest, privateKey);
-    // Same record shape vote recovery reads (poll_id, identityHash, voter_pub_key, outcome).
-    await logAttest({ timestamp, poll_id, voter_pub_key, identityHash, outcome: "signed", httpStatus: 200 });
+    // The audit record says a ballot key was signed for this poll, not whose
+    // or which: identity_hash next to voter_pub_key would let anyone reading
+    // the bucket match a person to their ballot's public ownership hash.
+    await logAttest({ timestamp, poll_id, outcome: "signed", httpStatus: 200 });
     return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, poll_id });
   });
 }

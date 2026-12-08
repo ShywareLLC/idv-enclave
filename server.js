@@ -1025,6 +1025,9 @@ async function start() {
   require("http").createServer(app).listen(OHTTP_INNER_PORT, "127.0.0.1");
   console.log(`Oblivious HTTP key config ${ohttpKey.config.toString("hex")} (inner listener 127.0.0.1:${OHTTP_INNER_PORT})`);
 
+  // Forget which device key each person was signed for once a poll closes.
+  require("./pollRetention.cjs").startPollRetention({ db, relayBaseURL: RELAY_BASE_URL });
+
   if (TLS_KEY && TLS_CERT && fs.existsSync(TLS_KEY) && fs.existsSync(TLS_CERT)) {
     const https = require("https");
     const server = https.createServer({ key: fs.readFileSync(TLS_KEY), cert: fs.readFileSync(TLS_CERT) }, app);

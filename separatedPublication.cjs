@@ -1,4 +1,15 @@
 const crypto = require('node:crypto');
+
+// The device signs the choices too (core ballotrules.VoterDeviceSigMessage /
+// BallotUpdateDeviceSigMessage): "[update:]nonce:poll:" + count, then each
+// choice as "|<utf8 byte length>:<choice>". A withdrawal signs "0".
+function encodeChoices(choices) {
+  const list = Array.isArray(choices) ? choices : [];
+  return [String(list.length), ...list.map(choice => Buffer.byteLength(String(choice), 'utf8') + ':' + choice)].join('|');
+}
+function deviceSigMessage(type, nonce, pollID, choices) {
+  return (type === 6 ? 'update:' : '') + nonce + ':' + pollID + ':' + encodeChoices(choices);
+}
 const hex32 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const key = value => crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(value, 'hex')]), format: 'der', type: 'spki' });
@@ -44,7 +55,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
     const choices = envelope.type === 2 ? data.choices : data.new_choices;
     if (!hex32(nonce) || !hex32(data.beacon_block_hash) || beacons[String(data.beacon_block_height)] !== data.beacon_block_hash) fail('Invalid nonce or stale ledger beacon');
     if (!['', undefined, 'nonce_only'].includes(data.submission_identifier_derivation)) fail('Unsupported submission identifier derivation');
-    const deviceMessage = (envelope.type === 6 ? 'update:' : '') + nonce + ':' + poll.poll_id;
+    const deviceMessage = deviceSigMessage(envelope.type, nonce, poll.poll_id, choices);
     if (!crypto.verify(null, Buffer.from(deviceMessage), key(data.voter_pub_key), Buffer.from(data.voter_sig || '', 'base64'))) fail('Invalid voter device signature');
     const enrollmentMessage = crypto.createHash('sha256').update(data.voter_pub_key + poll.poll_id + data.identity_hash).digest();
     if (!crypto.verify(null, enrollmentMessage, authorityPublicKey, Buffer.from(data.idv_attestation_sig || '', 'base64'))) fail('Invalid enrollment authority signature');
@@ -100,4 +111,4 @@ function signSeparatedRelease(release, privateKey) {
   return { type: 12, data: release, signature: crypto.sign(null, message, privateKey).toString('base64') };
 }
 
-module.exports = { buildSeparatedRelease, signSeparatedRelease, admissionFailureCode };
+module.exports = { encodeChoices, deviceSigMessage, buildSeparatedRelease, signSeparatedRelease, admissionFailureCode };
