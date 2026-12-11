@@ -281,6 +281,30 @@ async function getObjectStorageClient() {
   return objectStorageClient;
 }
 
+// Every audit record goes through this chain (auditChain.cjs): the bucket's
+// records must reproduce the signed head the TSA witness timestamps.
+const auditChain = require("./auditChain.cjs").createAuditChain(db, {
+  privateKey: PRIVATE_KEY_OBJ,
+  async put({ objectName, body, contentType, opcMeta }) {
+    const client = await getObjectStorageClient();
+    await client.putObject({
+      namespaceName: AUDIT_LOG_NAMESPACE,
+      bucketName: AUDIT_LOG_BUCKET,
+      objectName,
+      putObjectBody: body,
+      contentType,
+      opcMeta
+    });
+  }
+});
+
+// GET /audit-log/head -- the latest audit-chain head, signed with the
+// enclave's key (message: "shyware-audit-head-v1\n<seq>\n<head>\n<at>").
+app.get("/audit-log/head", (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.json(auditChain.head());
+});
+
 // -- Didit verification: this service calls Didit directly, independent of
 // anything Populist's backend reports. ---------------------------------------
 //
@@ -592,13 +616,7 @@ async function logPollCreateRequest(record) {
   try {
     const client = await getObjectStorageClient();
     const requestId = crypto.randomUUID();
-    await client.putObject({
-      namespaceName: AUDIT_LOG_NAMESPACE,
-      bucketName: AUDIT_LOG_BUCKET,
-      objectName: `poll-create-requests/${record.timestamp}-${requestId}.json`,
-      putObjectBody: Buffer.from(JSON.stringify({ requestId, ...record })),
-      contentType: "application/json"
-    });
+    await auditChain.append(`poll-create-requests/${record.timestamp}-${requestId}.json`, JSON.stringify({ requestId, ...record }));
   } catch (err) {
     console.error("logPollCreateRequest error:", err.message);
   }
@@ -734,13 +752,7 @@ async function logAttestRequest(record) {
   try {
     const client = await getObjectStorageClient();
     const requestId = crypto.randomUUID();
-    await client.putObject({
-      namespaceName: AUDIT_LOG_NAMESPACE,
-      bucketName: AUDIT_LOG_BUCKET,
-      objectName: `attest-requests/${record.timestamp}-${requestId}.json`,
-      putObjectBody: Buffer.from(JSON.stringify({ requestId, ...record })),
-      contentType: "application/json"
-    });
+    await auditChain.append(`attest-requests/${record.timestamp}-${requestId}.json`, JSON.stringify({ requestId, ...record }));
   } catch (err) {
     // Non-fatal: never let telemetry-write failure affect the actual
     // attestation response the caller is waiting on.
@@ -796,14 +808,7 @@ require("./voteShareGrants.cjs").installVoteShareRoutes(app, {
   firebaseUidOf: extractFirebaseUidFromVendorData,
   async log(record) {
     try {
-      const client = await getObjectStorageClient();
-      await client.putObject({
-        namespaceName: AUDIT_LOG_NAMESPACE,
-        bucketName: AUDIT_LOG_BUCKET,
-        objectName: `vote-share-keys/${record.timestamp}-${crypto.randomUUID()}.json`,
-        putObjectBody: Buffer.from(JSON.stringify(record)),
-        contentType: "application/json"
-      });
+      await auditChain.append(`vote-share-keys/${record.timestamp}-${crypto.randomUUID()}.json`, JSON.stringify(record));
     } catch (err) {
       console.error("vote-share grant log error:", err.message);
     }
@@ -822,14 +827,7 @@ require("./participationStamp.cjs").installParticipationStamp(app, {
   },
   async log(record) {
     try {
-      const client = await getObjectStorageClient();
-      await client.putObject({
-        namespaceName: AUDIT_LOG_NAMESPACE,
-        bucketName: AUDIT_LOG_BUCKET,
-        objectName: `participation-stamps/${record.timestamp}-${crypto.randomUUID()}.json`,
-        putObjectBody: Buffer.from(JSON.stringify(record)),
-        contentType: "application/json"
-      });
+      await auditChain.append(`participation-stamps/${record.timestamp}-${crypto.randomUUID()}.json`, JSON.stringify(record));
     } catch (err) {
       console.error("participation stamp log error:", err.message);
     }
@@ -976,15 +974,9 @@ app.post("/audit-log", async (req, res) => {
       return res.status(400).json({ error: "eventId and record are required" });
     }
 
-    const client = await getObjectStorageClient();
-    const namespace = AUDIT_LOG_NAMESPACE;
-    await client.putObject({
-      namespaceName: namespace,
-      bucketName: AUDIT_LOG_BUCKET,
-      objectName: `didit-webhook/${eventId}.json`,
-      putObjectBody: Buffer.from(JSON.stringify(record)),
-      contentType: "application/json"
-    });
+    const { written } = await auditChain.append(`didit-webhook/${eventId}.json`, JSON.stringify(record));
+    // The sender retries on an error; a failed write is a gap in the chain, then the retry.
+    if (!written) return res.status(500).json({ error: "internal error" });
 
     res.json({ success: true });
   } catch (err) {
