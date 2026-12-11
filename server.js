@@ -298,12 +298,6 @@ const auditChain = require("./auditChain.cjs").createAuditChain(db, {
   }
 });
 
-// GET /audit-log/head -- the latest audit-chain head, signed with the
-// enclave's key (message: "shyware-audit-head-v1\n<seq>\n<head>\n<at>").
-app.get("/audit-log/head", (_req, res) => {
-  res.set("Cache-Control", "no-store");
-  res.json(auditChain.head());
-});
 
 // -- Didit verification: this service calls Didit directly, independent of
 // anything Populist's backend reports. ---------------------------------------
@@ -370,6 +364,13 @@ const PUBLICATION_ADMISSION_SECRET = process.env.PUBLICATION_ADMISSION_SECRET;
 
 const app = express();
 app.use(express.json({ limit: "2mb" }));
+
+// GET /audit-log/head -- the latest audit-chain head, signed with the
+// enclave's key (message: "shyware-audit-head-v1\n<seq>\n<head>\n<at>").
+app.get("/audit-log/head", (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.json(auditChain.head());
+});
 
 app.get("/health", (_req, res) => {
   res.json({ status: "healthy", hasKey: Boolean(diditApiKey) });
