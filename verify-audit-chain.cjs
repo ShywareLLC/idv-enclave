@@ -36,7 +36,8 @@ async function main() {
     const page = await client.listObjects({ namespaceName: args.namespace, bucketName: args.bucket, start });
     for (const { name } of page.listObjects.objects) {
       const got = await client.getObject({ namespaceName: args.namespace, bucketName: args.bucket, objectName: name });
-      const seq = Number(got.opcMeta?.["chain-seq"]);
+      // The SDK reports metadata with its header prefix on reads (opc-meta-chain-seq).
+      const seq = Number(got.opcMeta?.["opc-meta-chain-seq"] ?? got.opcMeta?.["chain-seq"]);
       if (!Number.isInteger(seq) || seq < 1 || seq > witnessed.seq) continue;
       const chunks = [];
       for await (const chunk of got.value) chunks.push(Buffer.from(chunk));
