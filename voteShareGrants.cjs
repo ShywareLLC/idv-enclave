@@ -16,6 +16,9 @@
 //    presents the identity key; the enclave decrypts the document reference
 //    in memory, computes the poll's identity_hash (identityHash.cjs) and signs
 //    the same statement the chain verifies.
+// 1c. Browsers (POST /device-secret/delegate). A phone approving a browser
+//    vouches for it with a second credential under the same verification
+//    that ends with the approval; the browser never scans.
 // 2. Key statement (POST /vote-share/attest-key). The device proves it holds
 //    the secret with an HMAC over (account, device, its signing key, time);
 //    the enclave vouches that the signing key is the account's.
@@ -95,9 +98,12 @@ function createDeviceSecretTables(db) {
   `);
   // Shared with voteRecovery.cjs (same definition there).
   db.exec("CREATE TABLE IF NOT EXISTS authorized_vote_devices(poll_id TEXT NOT NULL,identity_hash TEXT NOT NULL,voter_pub_key TEXT NOT NULL,PRIMARY KEY(poll_id,identity_hash,voter_pub_key))");
-  if (!db.prepare("PRAGMA table_info(device_secrets)").all().some((c) => c.name === "document_ct")) {
-    db.exec("ALTER TABLE device_secrets ADD COLUMN document_ct TEXT NULL");
-  }
+  const columns = db.prepare("PRAGMA table_info(device_secrets)").all().map((c) => c.name);
+  if (!columns.includes("document_ct")) db.exec("ALTER TABLE device_secrets ADD COLUMN document_ct TEXT NULL");
+  // A browser a phone approved (POST /device-secret/delegate): its credential
+  // ends with the approval, and it names the device that vouched for it.
+  if (!columns.includes("expires_at")) db.exec("ALTER TABLE device_secrets ADD COLUMN expires_at TEXT NULL");
+  if (!columns.includes("delegated_from")) db.exec("ALTER TABLE device_secrets ADD COLUMN delegated_from TEXT NULL");
   // Every session ever presented for enrollment, kept forever: one use only.
   db.exec(`
     CREATE TABLE IF NOT EXISTS consumed_device_secret_sessions (
@@ -125,12 +131,22 @@ function openDocument(keyHex, sealedHex) {
   return Buffer.concat([decipher.update(sealed.subarray(28)), decipher.final()]).toString("utf8");
 }
 
-/// Verifies the device's HMAC over `fields` with its enrolled secret; returns its row or null.
-function provenDevice(db, userId, deviceId, fields, mac) {
-  const device = db.prepare("SELECT secret_hex, document_ct FROM device_secrets WHERE device_id = ? AND firebase_uid = ?").get(deviceId, userId);
+/// Verifies the device's HMAC over `fields` with its enrolled secret; returns
+/// its row or null. A delegated credential past its end counts as no device.
+function provenDevice(db, userId, deviceId, fields, mac, nowMs = Date.now()) {
+  const device = db.prepare("SELECT secret_hex, document_ct, expires_at, delegated_from FROM device_secrets WHERE device_id = ? AND firebase_uid = ?").get(deviceId, userId);
   if (!device || !sameHex(hmacHex(device.secret_hex, fields.join("\n")), mac)) return null;
+  if (device.expires_at && !(Date.parse(device.expires_at) > nowMs)) return null;
   return device;
 }
+
+/// What an enrolled phone MACs to vouch for a browser it approved, until `expiresAt`.
+function delegateRequestMessage(userId, deviceId, expiresAt, timestamp) {
+  return ["shyware-device-delegate-request-v1", userId, deviceId, expiresAt, timestamp].join("\n");
+}
+
+/// The longest a phone may vouch for a browser: the relay's approval (an hour) and a little slack.
+const MAX_DELEGATION_MS = 65 * 60 * 1000;
 
 /// The ballot request the device MACs (no session id anywhere).
 function ballotKeyRequestMessage(userId, deviceId, voterPubKeyHex, pollId, timestamp) {
@@ -198,6 +214,55 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
     return res.json({ device_id: deviceId, secret_hex: secretHex, identity_key_hex: identityKeyHex });
   });
 
+  // POST /device-secret/delegate -- a browser borrows the phone's verification.
+  // The phone that approves a browser (relay web_session.go) proves it holds
+  // its secret and presents its identity key; the enclave enrolls a second
+  // credential under the same verified document, sealed under a fresh
+  // identity key, that ends at expires_at. The phone seals it to a key only
+  // that browser holds, so the browser attests its own ballot keys (it holds
+  // their private keys; the enclave and the phone never do) without a scan of
+  // its own. It grants nothing the phone couldn't already do, for an hour at
+  // most; a delegated credential can't delegate again or vouch for vote-share
+  // keys.
+  app.post("/device-secret/delegate", async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const { user_id, device_id, identity_key, expires_at, timestamp, mac } = req.body || {};
+    if (typeof user_id !== "string" || !UID.test(user_id) || typeof device_id !== "string" || !DEVICE_ID.test(device_id)
+        || typeof identity_key !== "string" || !PUB_HEX.test(identity_key) || typeof mac !== "string" || !MAC_HEX.test(mac)
+        || typeof expires_at !== "string" || typeof timestamp !== "string") {
+      return res.status(400).json({ error: "user_id, device_id, identity_key, expires_at, timestamp and mac are required" });
+    }
+    const nowMs = now();
+    const at = Date.parse(timestamp);
+    if (!Number.isFinite(at) || Math.abs(nowMs - at) > MAX_SKEW_MS) return res.status(400).json({ error: "The request is stale; sign it again" });
+    const ends = Date.parse(expires_at);
+    if (!Number.isFinite(ends) || ends <= nowMs || ends - nowMs > MAX_DELEGATION_MS) {
+      return res.status(400).json({ error: "expires_at must be within the next hour" });
+    }
+    const device = provenDevice(db, user_id, device_id, delegateRequestMessage(user_id, device_id, expires_at, timestamp).split("\n"), mac, nowMs);
+    if (!device || !device.document_ct || device.delegated_from) {
+      await log({ timestamp: new Date(nowMs).toISOString(), user_id, device_id, outcome: "delegate_refused" });
+      return res.status(403).json({ error: "This device isn't enrolled for this account", code: "device_not_enrolled" });
+    }
+    let documentKey;
+    try { documentKey = openDocument(identity_key, device.document_ct); } catch {
+      return res.status(403).json({ error: "Identity key doesn't match this device", code: "device_not_enrolled" });
+    }
+    const delegateId = crypto.randomUUID();
+    const secretHex = crypto.randomBytes(32).toString("hex");
+    const identityKeyHex = crypto.randomBytes(32).toString("hex");   // not kept here
+    const expiresAt = new Date(ends).toISOString();
+    const createdAt = new Date(nowMs).toISOString();
+    db.transaction(() => {
+      // Ended delegations are useless (provenDevice); drop them as we go.
+      db.prepare("DELETE FROM device_secrets WHERE expires_at IS NOT NULL AND expires_at < ?").run(createdAt);
+      db.prepare("INSERT INTO device_secrets (device_id, firebase_uid, secret_hex, created_at, document_ct, expires_at, delegated_from) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(delegateId, user_id, secretHex, createdAt, sealDocument(identityKeyHex, documentKey), expiresAt, device_id);
+    })();
+    await log({ timestamp: createdAt, user_id, device_id, outcome: "delegated" });
+    return res.json({ device_id: delegateId, secret_hex: secretHex, identity_key_hex: identityKeyHex, expires_at: expiresAt });
+  });
+
   app.post("/vote-share/attest-key", async (req, res) => {
     res.set("Cache-Control", "no-store");
     const { user_id, device_id, pub_key, timestamp, mac } = req.body || {};
@@ -212,7 +277,8 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
     }
     const proven = provenDevice(db, user_id, device_id, keyRequestMessage(user_id, device_id, pub_key, timestamp).split("\n"), mac);
     // Enrollments from before freshness and document sealing don't count.
-    const device = proven?.document_ct ? proven : null;
+    // Nor does a browser's borrowed credential: grants are the phone's to sign.
+    const device = proven?.document_ct && !proven.delegated_from ? proven : null;
     if (!device) {
       await log({ timestamp: new Date(now()).toISOString(), user_id, device_id, outcome: "device_proof_failed" });
       return res.status(403).json({ error: "This device isn't enrolled for this account", code: "device_not_enrolled" });
@@ -237,7 +303,7 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
     }
     const at = Date.parse(requestedAt);
     if (!Number.isFinite(at) || Math.abs(now() - at) > MAX_SKEW_MS) return res.status(400).json({ error: "The request is stale; sign it again" });
-    const device = provenDevice(db, user_id, device_id, ballotKeyRequestMessage(user_id, device_id, voter_pub_key, poll_id, requestedAt).split("\n"), mac);
+    const device = provenDevice(db, user_id, device_id, ballotKeyRequestMessage(user_id, device_id, voter_pub_key, poll_id, requestedAt).split("\n"), mac, now());
     if (!device) {
       await logAttest({ timestamp, poll_id, outcome: "device_proof_failed", httpStatus: 403 });
       return res.status(403).json({ error: "This device isn't enrolled for this account", code: "device_not_enrolled" });
@@ -260,4 +326,4 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
   });
 }
 
-module.exports = { matchesCommitment, keyAttestationMessage, keyRequestMessage, ballotKeyRequestMessage, verifyEd25519, hmacHex, sealDocument, openDocument, provenDevice, UID, DEVICE_ID, MAC_HEX, PUB_HEX, MAX_SKEW_MS, installVoteShareRoutes };
+module.exports = { matchesCommitment, keyAttestationMessage, keyRequestMessage, ballotKeyRequestMessage, delegateRequestMessage, MAX_DELEGATION_MS, verifyEd25519, hmacHex, sealDocument, openDocument, provenDevice, UID, DEVICE_ID, MAC_HEX, PUB_HEX, MAX_SKEW_MS, installVoteShareRoutes };
