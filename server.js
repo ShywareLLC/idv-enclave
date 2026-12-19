@@ -805,14 +805,15 @@ require("./voteShareGrants.cjs").installVoteShareRoutes(app, {
     return `${idv.document_type || ""}:${idv.issuing_state || idv.country || ""}:${idv.document_number}`;
   },
   logAttest: (record) => logAttestRequest(record),
-  // "tenant/core/id" scopes: only on a configured ledger, only for a tenant
-  // whose on-chain manifest names Didit (one identity provider per tenant,
-  // so no one holds two entries in a scope).
+  // "tenant/core/id" scopes: only on a configured ledger, and only the scopes
+  // the tenant's on-chain provider allows (scopePolicy.cjs): store entries
+  // for Didit tenants (one provider per tenant, so no one holds two entries
+  // in a scope), and "<tenant>/recovery/holder" for Didit and Identus tenants.
   async checkScope(scope, body) {
     if (!scope.includes("/")) return null;
     const [tenant, core, id] = scope.split("/");
-    if (!TENANT_ID.test(tenant || "") || !TWO_LIST_CORES.includes(core) || !id || scope.split("/").length !== 3) return "Invalid ledger scope";
-    return (await tenantProvider(body?.ledger, tenant)) === "didit" ? null : "This tenant does not use Didit identity";
+    if (!TENANT_ID.test(tenant || "") || !ATTESTED_CORES.includes(core) || !id || scope.split("/").length !== 3) return "Invalid ledger scope";
+    return scopeAllowed(await tenantProvider(body?.ledger, tenant), core, id) ? null : "This tenant's identity provider does not use this scope";
   },
   checkDiditSession,
   firebaseUidOf: extractFirebaseUidFromVendorData,
@@ -956,7 +957,7 @@ app.post("/publication/admit", async (req, res) => {
 const TWO_LIST_LEDGERS = Object.fromEntries(String(process.env.TWO_LIST_LEDGERS || "").split(",").map(e => e.trim()).filter(Boolean)
   .map(e => { const at = e.indexOf("="); return [e.slice(0, at), e.slice(at + 1).replace(/\/$/, "")]; }));
 const TENANT_ID = /^[a-z0-9][a-z0-9_-]{0,62}$/;
-const TWO_LIST_CORES = ["store"];
+const { scopeAllowed, CORES: ATTESTED_CORES } = require("./scopePolicy.cjs");
 
 // The tenant's identity provider, from its manifest on the ledger itself.
 // null for an unknown ledger or tenant; throws when the ledger is unreachable.
