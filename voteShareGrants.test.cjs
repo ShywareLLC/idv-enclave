@@ -11,7 +11,7 @@ const COMMITMENT = crypto.createHash("sha256").update(Buffer.from(ENROLL_SECRET,
 require("./identityHash.cjs").configureIdentityHash(enclave.privateKey);
 const devicePub = crypto.generateKeyPairSync("ed25519").publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
 
-function setup() {
+function setup(extra = {}) {
   const routes = {};
   const app = { post: (p, h) => { routes[p] = h; } };
   const logged = [];
@@ -24,7 +24,8 @@ function setup() {
     firebaseUidOf: (d) => d.uid,
     documentKeyOf: (d) => `${d.id_verification.document_type}:${d.id_verification.country}:${d.id_verification.document_number}`,
     log: async (r) => logged.push(r),
-    logAttest: async (r) => logged.push(r)
+    logAttest: async (r) => logged.push(r),
+    ...extra
   });
   const call = async (p, body) => {
     let status = 200, payload;
@@ -148,4 +149,32 @@ test("an approved browser borrows the phone's verification until the approval en
   clock += 61 * 60 * 1000;
   assert.equal((await attest(browser.body, browserPub, "poll-2")).status, 403, "ended with the approval");
   assert.equal((await attest(phone, phonePub, "poll-2")).status, 200, "the phone's own credential doesn't expire");
+});
+
+function attestBody(enrolled, scope, extra = {}) {
+  const timestamp = new Date().toISOString();
+  return { user_id: "alice", device_id: enrolled.device_id, voter_pub_key: devicePub, poll_id: scope, timestamp,
+    mac: hmacHex(enrolled.secret_hex, ballotKeyRequestMessage("alice", enrolled.device_id, devicePub, scope, timestamp)),
+    identity_key: enrolled.identity_key_hex, ...extra };
+}
+
+test("a ledger scope is attested only where the tenant's provider allows it", async () => {
+  const providers = { "vaults-biz": "didit", keybox: "wallet" };
+  const { call } = setup({ checkScope: async (scope, body) => (!scope.includes("/") ? null
+    : body.ledger === "community" && providers[scope.split("/")[0]] === "didit" ? null : "This tenant does not use Didit identity") });
+  const enrolled = (await call("/device-secret/enroll", { session_id: "s1", user_id: "alice", enrollment_secret: ENROLL_SECRET })).body;
+  const ok = await call("/attest", attestBody(enrolled, "vaults-biz/store/vault-1", { ledger: "community" }));
+  assert.equal(ok.status, 200);
+  const digest = crypto.createHash("sha256").update(devicePub + "vaults-biz/store/vault-1" + ok.body.identity_hash).digest();
+  assert.ok(crypto.verify(null, digest, enclave.publicKey, Buffer.from(ok.body.idv_attestation_sig, "hex")), "the statement the two-list gate verifies");
+  assert.equal((await call("/attest", attestBody(enrolled, "keybox/store/vault-1", { ledger: "community" }))).status, 403, "a wallet tenant");
+  assert.equal((await call("/attest", attestBody(enrolled, "vaults-biz/store/vault-1"))).status, 403, "no ledger named");
+  assert.equal((await call("/attest", attestBody(enrolled, "POLL-1"))).status, 200, "voting polls unchanged");
+});
+
+test("without a scope policy, slash scopes are refused and polls still attest", async () => {
+  const { call } = setup();
+  const enrolled = (await call("/device-secret/enroll", { session_id: "s1", user_id: "alice", enrollment_secret: ENROLL_SECRET })).body;
+  assert.equal((await call("/attest", attestBody(enrolled, "vaults-biz/store/vault-1", { ledger: "community" }))).status, 403);
+  assert.equal((await call("/attest", attestBody(enrolled, "POLL-1"))).status, 200);
 });

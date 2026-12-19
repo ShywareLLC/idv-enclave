@@ -153,7 +153,10 @@ function ballotKeyRequestMessage(userId, deviceId, voterPubKeyHex, pollId, times
   return ["shyware-ballot-key-request-v1", userId, deviceId, voterPubKeyHex, pollId, timestamp].join("\n");
 }
 
-function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, firebaseUidOf, documentKeyOf, log = async () => {}, logAttest = async () => {}, now = () => Date.now() }) {
+// checkScope(scope, body): null when the scope may be attested, else an
+// error message. A voting poll id has no "/"; "tenant/core/id" scopes on a
+// shyware ledger are only for tenants whose identity provider is Didit.
+function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, firebaseUidOf, documentKeyOf, checkScope = async (scope) => (scope.includes("/") ? "Ledger scopes are not configured" : null), log = async () => {}, logAttest = async () => {}, now = () => Date.now() }) {
   createDeviceSecretTables(db);
   // Sessions are kept as hashes: the table itself never holds a usable id.
   const sessionHash = (id) => crypto.createHash("sha256").update(id, "utf8").digest("hex");
@@ -303,6 +306,12 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
     }
     const at = Date.parse(requestedAt);
     if (!Number.isFinite(at) || Math.abs(now() - at) > MAX_SKEW_MS) return res.status(400).json({ error: "The request is stale; sign it again" });
+    let refused;
+    try { refused = await checkScope(poll_id, req.body); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
+    if (refused) {
+      await logAttest({ timestamp, outcome: "scope_refused", httpStatus: 403 });
+      return res.status(403).json({ error: refused, code: "scope_refused" });
+    }
     const device = provenDevice(db, user_id, device_id, ballotKeyRequestMessage(user_id, device_id, voter_pub_key, poll_id, requestedAt).split("\n"), mac, now());
     if (!device) {
       await logAttest({ timestamp, poll_id, outcome: "device_proof_failed", httpStatus: 403 });

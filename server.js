@@ -805,6 +805,15 @@ require("./voteShareGrants.cjs").installVoteShareRoutes(app, {
     return `${idv.document_type || ""}:${idv.issuing_state || idv.country || ""}:${idv.document_number}`;
   },
   logAttest: (record) => logAttestRequest(record),
+  // "tenant/core/id" scopes: only on a configured ledger, only for a tenant
+  // whose on-chain manifest names Didit (one identity provider per tenant,
+  // so no one holds two entries in a scope).
+  async checkScope(scope, body) {
+    if (!scope.includes("/")) return null;
+    const [tenant, core, id] = scope.split("/");
+    if (!TENANT_ID.test(tenant || "") || !TWO_LIST_CORES.includes(core) || !id || scope.split("/").length !== 3) return "Invalid ledger scope";
+    return (await tenantProvider(body?.ledger, tenant)) === "didit" ? null : "This tenant does not use Didit identity";
+  },
   checkDiditSession,
   firebaseUidOf: extractFirebaseUidFromVendorData,
   async log(record) {
@@ -947,6 +956,20 @@ app.post("/publication/admit", async (req, res) => {
 const TWO_LIST_LEDGERS = Object.fromEntries(String(process.env.TWO_LIST_LEDGERS || "").split(",").map(e => e.trim()).filter(Boolean)
   .map(e => { const at = e.indexOf("="); return [e.slice(0, at), e.slice(at + 1).replace(/\/$/, "")]; }));
 const TENANT_ID = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+const TWO_LIST_CORES = ["store"];
+
+// The tenant's identity provider, from its manifest on the ledger itself.
+// null for an unknown ledger or tenant; throws when the ledger is unreachable.
+async function tenantProvider(ledger, tenant) {
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  if (!rpc || !TENANT_ID.test(String(tenant))) return null;
+  try {
+    return (await ledgerQuery(rpc, `/-/tenant/${tenant}`)).manifest?.identity?.provider || null;
+  } catch (error) {
+    if (error.notFound) return null;
+    throw error;
+  }
+}
 
 async function ledgerQuery(rpc, path) {
   const r = await fetch(rpc + "/abci_query?path=" + encodeURIComponent(JSON.stringify(path)), { signal: AbortSignal.timeout(10000) });
@@ -994,16 +1017,12 @@ app.options("/enroll/wallet", (_req, res) => walletCors(res).sendStatus(204));
 app.post("/enroll/wallet", async (req, res) => {
   walletCors(res);
   const { ledger, scope } = req.body || {};
-  const rpc = TWO_LIST_LEDGERS[ledger];
   const tenant = typeof scope === "string" ? scope.split("/")[0] : "";
-  if (!rpc || !TENANT_ID.test(tenant)) return res.status(400).json({ error: "Invalid enrollment request" });
-  try {
-    const record = await ledgerQuery(rpc, `/-/tenant/${tenant}`);
-    const manifest = record.manifest; // the tenant's shyconfig, inline JSON
-    if (manifest?.identity?.provider !== "wallet") return res.status(403).json({ error: "This tenant does not use wallet identity" });
-  } catch (error) {
-    return res.status(error.notFound ? 404 : 503).json({ error: error.notFound ? "Unknown tenant" : "Ledger unavailable" });
-  }
+  if (!TWO_LIST_LEDGERS[ledger] || !TENANT_ID.test(tenant)) return res.status(400).json({ error: "Invalid enrollment request" });
+  let provider;
+  try { provider = await tenantProvider(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
+  if (provider === null) return res.status(404).json({ error: "Unknown tenant" });
+  if (provider !== "wallet") return res.status(403).json({ error: "This tenant does not use wallet identity" });
   try {
     return res.json(require("./walletEnrollment.cjs").enrollWallet(req.body, PRIVATE_KEY_OBJ));
   } catch (error) {
