@@ -1,0 +1,53 @@
+// Wallet enrollment: proves the participant controls the wallet before the
+// enclave enrolls their device key for a scope. Same output as a Didit
+// enrollment (an idv_attestation_sig over sha256(device_pub || scope ||
+// identity_hash)), so the admission gate never needs to know which provider
+// enrolled a participant. Before this, a wallet identity was any address
+// anyone typed: nothing proved ownership.
+//
+// The wallet signs, with EIP-191 personal_sign, the message from
+// walletEnrollmentMessage(scope, devicePubKey, issuedAt). identity_hash =
+// sha256(lowercase(address) + ":" + scope), core's wallet identity format.
+const crypto = require('node:crypto');
+const { secp256k1 } = require('@noble/curves/secp256k1');
+const { keccak_256 } = require('@noble/hashes/sha3');
+
+const MAX_AGE_SECONDS = 600;
+const hex32 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+
+function walletEnrollmentMessage(scope, devicePubKey, issuedAt) {
+  return `Shyware enrollment\nscope: ${scope}\ndevice: ${devicePubKey}\nissued: ${issuedAt}`;
+}
+
+// The address that signed message with EIP-191 personal_sign, lowercase, or throws.
+function recoverPersonalSign(message, signatureHex) {
+  const sig = Buffer.from(String(signatureHex || '').replace(/^0x/, ''), 'hex');
+  if (sig.length !== 65) throw new Error('Invalid wallet signature');
+  let v = sig[64];
+  if (v >= 27) v -= 27;
+  if (v !== 0 && v !== 1) throw new Error('Invalid wallet signature');
+  const body = Buffer.from(message, 'utf8');
+  const digest = keccak_256(Buffer.concat([Buffer.from(`\x19Ethereum Signed Message:\n${body.length}`, 'utf8'), body]));
+  const point = secp256k1.Signature.fromCompact(sig.subarray(0, 64)).addRecoveryBit(v).recoverPublicKey(digest);
+  const uncompressed = point.toRawBytes(false).subarray(1);
+  return '0x' + Buffer.from(keccak_256(uncompressed)).subarray(12).toString('hex');
+}
+
+function walletIdentityHash(address, scope) {
+  return crypto.createHash('sha256').update(address.toLowerCase() + ':' + scope).digest('hex');
+}
+
+// Checks the request and returns {identity_hash, idv_attestation_sig (base64)}.
+function enrollWallet({ scope, device_pub_key, wallet_address, wallet_sig, issued_at }, privateKey, now = Math.floor(Date.now() / 1000)) {
+  if (typeof scope !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,62}\/(store|chat|wire|voting)\/[A-Za-z0-9._:-]{1,128}$/.test(scope)) throw new Error('Invalid scope');
+  if (!hex32(device_pub_key)) throw new Error('Invalid device key');
+  if (typeof wallet_address !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(wallet_address)) throw new Error('Invalid wallet address');
+  if (!Number.isInteger(issued_at) || issued_at > now + 60 || now - issued_at > MAX_AGE_SECONDS) throw new Error('Stale enrollment request');
+  const signer = recoverPersonalSign(walletEnrollmentMessage(scope, device_pub_key, issued_at), wallet_sig);
+  if (signer !== wallet_address.toLowerCase()) throw new Error('The wallet did not sign this enrollment');
+  const identityHash = walletIdentityHash(wallet_address, scope);
+  const message = crypto.createHash('sha256').update(device_pub_key + scope + identityHash).digest();
+  return { identity_hash: identityHash, idv_attestation_sig: crypto.sign(null, message, privateKey).toString('base64') };
+}
+
+module.exports = { walletEnrollmentMessage, recoverPersonalSign, walletIdentityHash, enrollWallet, MAX_AGE_SECONDS };

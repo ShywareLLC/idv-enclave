@@ -1,0 +1,51 @@
+const test = require('node:test');
+const assert = require('node:assert');
+const crypto = require('node:crypto');
+const { secp256k1 } = require('@noble/curves/secp256k1');
+const { keccak_256 } = require('@noble/hashes/sha3');
+const { walletEnrollmentMessage, recoverPersonalSign, enrollWallet, walletIdentityHash } = require('./walletEnrollment.cjs');
+
+// A wallet: secp256k1 key, Ethereum address, EIP-191 personal_sign.
+function wallet() {
+  const priv = secp256k1.utils.randomPrivateKey();
+  const address = '0x' + Buffer.from(keccak_256(secp256k1.getPublicKey(priv, false).subarray(1))).subarray(12).toString('hex');
+  const sign = message => {
+    const body = Buffer.from(message, 'utf8');
+    const digest = keccak_256(Buffer.concat([Buffer.from(`\x19Ethereum Signed Message:\n${body.length}`), body]));
+    const sig = secp256k1.sign(digest, priv);
+    return '0x' + Buffer.concat([Buffer.from(sig.toCompactRawBytes()), Buffer.from([27 + sig.recovery])]).toString('hex');
+  };
+  return { address, sign };
+}
+
+test('an independent EIP-191 vector recovers its signer', () => {
+  // web3.js docs: web3.eth.accounts.sign('Some data', '0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318')
+  const sig = '0xb91467e570a6466aa9e9876cbcd013baba02900b8979d43fe208a4a4f339f5fd6007e74cd82e037b800186422fc2da167c747ef045e5d18a5f5d4300f8e1a0291c';
+  assert.equal(recoverPersonalSign('Some data', sig), '0x2c7536e3605d9c16a7a3d7b1898e529396a65c23');
+  const w = wallet();
+  assert.equal(recoverPersonalSign('Hello World', w.sign('Hello World')), w.address);
+  assert.throws(() => recoverPersonalSign('Hello World', '0x00'));
+});
+
+test('the enclave enrolls a device only for the wallet that signed', () => {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
+  const w = wallet();
+  const other = wallet();
+  const device = crypto.randomBytes(32).toString('hex');
+  const scope = 'keybox/store/vault';
+  const now = 1_800_000_000;
+  const request = { scope, device_pub_key: device, wallet_address: w.address, issued_at: now, wallet_sig: w.sign(walletEnrollmentMessage(scope, device, now)) };
+
+  const out = enrollWallet(request, privateKey, now + 5);
+  assert.equal(out.identity_hash, walletIdentityHash(w.address, scope));
+  const message = crypto.createHash('sha256').update(device + scope + out.identity_hash).digest();
+  assert.ok(crypto.verify(null, message, publicKey, Buffer.from(out.idv_attestation_sig, 'base64')), 'same attestation shape as Didit enrollment');
+
+  assert.throws(() => enrollWallet({ ...request, wallet_address: other.address }, privateKey, now), /did not sign/, 'claiming someone else\'s address');
+  assert.throws(() => enrollWallet({ ...request, device_pub_key: crypto.randomBytes(32).toString('hex') }, privateKey, now), /did not sign/, 'another device');
+  assert.throws(() => enrollWallet({ ...request, scope: 'keybox/store/other' }, privateKey, now), /did not sign/, 'another scope');
+  assert.throws(() => enrollWallet(request, privateKey, now + 601), /Stale/);
+  assert.throws(() => enrollWallet({ ...request, scope: 'Bad/store/x' }, privateKey, now), /Invalid scope/);
+  // Address case doesn't change the identity.
+  assert.equal(enrollWallet({ ...request, wallet_address: w.address.toUpperCase().replace('0X', '0x') }, privateKey, now).identity_hash, out.identity_hash);
+});

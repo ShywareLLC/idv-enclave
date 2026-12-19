@@ -1,0 +1,97 @@
+const test = require('node:test');
+const assert = require('node:assert');
+const crypto = require('node:crypto');
+const { deviceMessage, ownerHash, recordsRoot, buildTwoListRelease, signTwoListRelease, admissionFailureCode } = require('./twoListPublication.cjs');
+
+const sha = v => crypto.createHash('sha256').update(v).digest('hex');
+const enclave = crypto.generateKeyPairSync('ed25519');
+const BEACON = sha('block-7');
+const beacons = { 7: BEACON };
+
+// The core's /records/<scope> snapshot, in the exact shape release.go emits.
+function snapshotOf(submissions = [], participants = []) {
+  const records = JSON.stringify({ contract: 'shystore-records-v1',
+    period: { period_id: 'vault', domain_type: 'shystore', start_time: 1, status: 'open', created_at: 1 },
+    submissions, participants });
+  return { records, records_root: recordsRoot('shystore', 'vault', records) };
+}
+
+function device() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  return { pub: publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex'), priv: privateKey };
+}
+
+// A participant enrolled for keybox/store/vault, and the envelopes their device makes.
+function participant(name, enrollScope = 'keybox/store/vault', scope = 'keybox/store/vault') {
+  const d = device();
+  const identity = sha('person:' + name);
+  const enrollment = crypto.sign(null, crypto.createHash('sha256').update(d.pub + enrollScope + identity).digest(), enclave.privateKey).toString('base64');
+  const envelope = (op, payload, extra = {}) => {
+    const nonce = crypto.randomBytes(32).toString('hex');
+    const payloadJSON = payload == null ? null : JSON.stringify(payload);
+    return { op, data: { scoping_id: 'vault', device_pub_key: d.pub, identity_hash: identity, idv_attestation_sig: enrollment,
+      submission_nonce: nonce, beacon_block_hash: BEACON, beacon_block_height: 7,
+      ...(payloadJSON == null ? {} : { payload_json: payloadJSON }),
+      device_sig: crypto.sign(null, Buffer.from(deviceMessage(op, nonce, scope, payloadJSON)), d.priv).toString('base64'), ...extra } };
+  };
+  const idOf = env => sha(Buffer.concat([Buffer.from(BEACON, 'hex'), Buffer.from(env.data.submission_nonce, 'hex')]));
+  return { d, identity, envelope, idOf, owner: ownerHash(d.pub, scope) };
+}
+
+const build = (snapshot, submissions) => buildTwoListRelease({ core: 'store', tenant: 'keybox', snapshot, submissions, authorityPublicKey: enclave.publicKey, beacons });
+
+test('submit, replay, replace and withdraw by the owner', () => {
+  const alice = participant('alice');
+  const bob = participant('bob');
+  const a1 = alice.envelope('submit', { commitment: 'a1' });
+  const b1 = bob.envelope('submit', { commitment: 'b1' });
+  const release = build(snapshotOf(), [a1, b1]);
+  assert.equal(release.contract, 'shystore-separated-release-v1');
+  assert.equal(release.submissions.length, 2);
+  assert.equal(release.new_enrollments, 2);
+  assert.deepEqual(release.participants.map(p => p.identity_hash), [alice.identity, bob.identity].sort());
+  assert.ok(release.submissions[0].submission_id < release.submissions[1].submission_id, 'sorted independently');
+  assert.ok(!JSON.stringify(release).includes(alice.d.pub), 'no device key in the release');
+  assert.ok(!JSON.stringify(release).includes(a1.data.submission_nonce), 'no nonce in the release');
+
+  const after = snapshotOf(release.submissions, release.participants);
+  assert.equal(build(after, [a1]).new_enrollments, 0, 'a replayed submit is a no-op');
+  assert.throws(() => build(after, [alice.envelope('submit', { commitment: 'again' })]), /Duplicate/);
+
+  const a2 = alice.envelope('replace', { commitment: 'a2' }, { old_submission_id: alice.idOf(a1) });
+  const replaced = build(after, [a2]);
+  assert.ok(replaced.submissions.some(s => s.submission_id === alice.idOf(a2) && s.payload.commitment === 'a2' && s.owner_hash === alice.owner));
+  assert.ok(!replaced.submissions.some(s => s.submission_id === alice.idOf(a1)));
+
+  // Bob can't replace or withdraw Alice's secret, even naming it.
+  assert.throws(() => build(after, [bob.envelope('replace', { x: 1 }, { old_submission_id: alice.idOf(a1) })]), /own/);
+  const withdrawn = build(after, [alice.envelope('withdraw', null, { old_submission_id: alice.idOf(a1) })]);
+  assert.equal(withdrawn.submissions.length, 1);
+  assert.deepEqual(withdrawn.participants, [{ identity_hash: bob.identity }]);
+});
+
+test('refusals name the failing submission', () => {
+  const alice = participant('alice');
+  const eve = participant('eve', 'other-tenant/store/vault'); // enrolled for another tenant's bucket
+  const cases = [
+    [eve.envelope('submit', { c: 1 }), 'invalid_enrollment_signature'],
+    [{ ...alice.envelope('submit', { c: 1 }), data: { ...alice.envelope('submit', { c: 1 }).data, beacon_block_height: 8 } }, 'invalid_or_expired_beacon'],
+    [{ ...alice.envelope('submit', { c: 1 }), data: { ...alice.envelope('submit', { c: 1 }).data, payload_json: '{"c":2}' } }, 'invalid_device_signature'],
+    [alice.envelope('submit', 'not-an-object'), 'invalid_payload'],
+  ];
+  for (const [env, code] of cases) {
+    try { build(snapshotOf(), [participant('ok').envelope('submit', { ok: 1 }), env]); assert.fail('accepted ' + code); }
+    catch (error) { assert.equal(admissionFailureCode(error), code); assert.equal(error.submissionIndex, 1); }
+  }
+  const tampered = snapshotOf();
+  tampered.records_root = sha('other');
+  assert.throws(() => build(tampered, [alice.envelope('submit', { c: 1 })]), /Snapshot commitment/);
+});
+
+test('the signature covers the exact release JSON', () => {
+  const alice = participant('alice');
+  const signed = signTwoListRelease('store', build(snapshotOf(), [alice.envelope('submit', { c: 1 })]), enclave.privateKey);
+  assert.equal(signed.type, 8);
+  const message = crypto.createHash('sha256').update('shystore-separated-release-v1\0').update(JSON.stringify(signed.data)).digest();
+  assert.ok(crypto.verify(null, message, enclave.publicKey, Buffer.from(signed.signature, 'base64')));
+});

@@ -909,6 +909,8 @@ require('./voteRecovery.cjs').installVoteRecovery({app, db,
 app.post("/publication/admit", async (req, res) => {
   const auth = req.get("authorization") || "";
   if (!PUBLICATION_ADMISSION_SECRET || !timingSafeEqual(auth.startsWith("Bearer ") ? auth.slice(7) : "", PUBLICATION_ADMISSION_SECRET)) return res.status(401).json({ error: "unauthorized" });
+  // Two-list cores (shystore, ...): same gate, generic builder; voting below is unchanged.
+  if (req.body?.core !== undefined) return admitTwoList(req, res);
   const { poll_id, submissions } = req.body || {};
   if (typeof poll_id !== "string" || !poll_id || !Array.isArray(submissions) || !RELAY_BASE_URL) return res.status(400).json({ error: "Invalid admission request" });
   try {
@@ -935,6 +937,72 @@ app.post("/publication/admit", async (req, res) => {
       return res.status(403).json({ error: "Publication admission rejected", reason: code, submission_index: error.submissionIndex });
     }
     return res.status(503).json({ error: "Publication admission unavailable" });
+  }
+});
+
+// -- Two-list cores on a shyware ledger -----------------------------------
+// TWO_LIST_LEDGERS="community=https://community.shyware.fyi": each ledger's
+// public CometBFT RPC. The gate reads the scope's records and recent block
+// hashes from the ledger itself, never from the caller.
+const TWO_LIST_LEDGERS = Object.fromEntries(String(process.env.TWO_LIST_LEDGERS || "").split(",").map(e => e.trim()).filter(Boolean)
+  .map(e => { const at = e.indexOf("="); return [e.slice(0, at), e.slice(at + 1).replace(/\/$/, "")]; }));
+const TENANT_ID = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+
+async function ledgerQuery(rpc, path) {
+  const r = await fetch(rpc + "/abci_query?path=" + encodeURIComponent(JSON.stringify(path)), { signal: AbortSignal.timeout(10000) });
+  if (!r.ok) throw new Error("Ledger unavailable");
+  const response = (await r.json())?.result?.response;
+  if (!response || response.code) throw Object.assign(new Error(response?.log || "Ledger query failed"), { notFound: true });
+  return JSON.parse(Buffer.from(response.value || "", "base64").toString("utf8"));
+}
+
+async function ledgerBeacons(rpc) {
+  const status = await (await fetch(rpc + "/status", { signal: AbortSignal.timeout(10000) })).json();
+  const top = Number(status?.result?.sync_info?.latest_block_height);
+  if (!Number.isInteger(top) || top < 1) throw new Error("Ledger unavailable");
+  const chain = await (await fetch(rpc + "/blockchain?minHeight=" + Math.max(1, top - 19) + "&maxHeight=" + top, { signal: AbortSignal.timeout(10000) })).json();
+  return Object.fromEntries((chain?.result?.block_metas || []).map(m => [String(m.header.height), String(m.block_id.hash).toLowerCase()]));
+}
+
+async function admitTwoList(req, res) {
+  const { ledger, tenant, core, scoping_id, submissions } = req.body || {};
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  const { DOMAINS, buildTwoListRelease, signTwoListRelease, admissionFailureCode } = require("./twoListPublication.cjs");
+  if (!rpc || !TENANT_ID.test(String(tenant)) || !DOMAINS[core] || typeof scoping_id !== "string" || !scoping_id || !Array.isArray(submissions)) return res.status(400).json({ error: "Invalid admission request" });
+  try {
+    const [snapshot, beacons] = await Promise.all([ledgerQuery(rpc, `/${tenant}/${core}/records/${scoping_id}`), ledgerBeacons(rpc)]);
+    const release = buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPublicKey: crypto.createPublicKey(PUBLIC_KEY_PEM), beacons });
+    if (release.scoping_id !== scoping_id) return res.status(403).json({ error: "Scope mismatch" });
+    return res.json(signTwoListRelease(core, release, PRIVATE_KEY_OBJ));
+  } catch (error) {
+    if (Number.isInteger(error.submissionIndex)) {
+      const code = admissionFailureCode(error);
+      console.warn("Two-list admission rejected: " + code);
+      return res.status(403).json({ error: "Publication admission rejected", reason: code, submission_index: error.submissionIndex });
+    }
+    return res.status(error.notFound ? 404 : 503).json({ error: "Publication admission unavailable" });
+  }
+}
+
+// POST /enroll/wallet {ledger, scope, device_pub_key, wallet_address, wallet_sig, issued_at}:
+// the wallet's own signature proves ownership; only for tenants whose
+// on-chain manifest names the wallet provider. Self-authenticating like /attest.
+app.post("/enroll/wallet", async (req, res) => {
+  const { ledger, scope } = req.body || {};
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  const tenant = typeof scope === "string" ? scope.split("/")[0] : "";
+  if (!rpc || !TENANT_ID.test(tenant)) return res.status(400).json({ error: "Invalid enrollment request" });
+  try {
+    const record = await ledgerQuery(rpc, `/-/tenant/${tenant}`);
+    const manifest = record.manifest; // the tenant's shyconfig, inline JSON
+    if (manifest?.identity?.provider !== "wallet") return res.status(403).json({ error: "This tenant does not use wallet identity" });
+  } catch (error) {
+    return res.status(error.notFound ? 404 : 503).json({ error: error.notFound ? "Unknown tenant" : "Ledger unavailable" });
+  }
+  try {
+    return res.json(require("./walletEnrollment.cjs").enrollWallet(req.body, PRIVATE_KEY_OBJ));
+  } catch (error) {
+    return res.status(403).json({ error: error.message });
   }
 });
 
