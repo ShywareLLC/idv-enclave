@@ -987,7 +987,12 @@ async function admitTwoList(req, res) {
 // POST /enroll/wallet {ledger, scope, device_pub_key, wallet_address, wallet_sig, issued_at}:
 // the wallet's own signature proves ownership; only for tenants whose
 // on-chain manifest names the wallet provider. Self-authenticating like /attest.
+// Browsers enroll directly (the consumer's server never sees the wallet
+// address): CORS for this one self-authenticating route, no credentials.
+const walletCors = (res) => res.set({ "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST", "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "600" });
+app.options("/enroll/wallet", (_req, res) => walletCors(res).sendStatus(204));
 app.post("/enroll/wallet", async (req, res) => {
+  walletCors(res);
   const { ledger, scope } = req.body || {};
   const rpc = TWO_LIST_LEDGERS[ledger];
   const tenant = typeof scope === "string" ? scope.split("/")[0] : "";
