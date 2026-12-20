@@ -963,6 +963,97 @@ async function admitTwoList(req, res) {
 // address): CORS for this one self-authenticating route, no credentials.
 const walletCors = (res) => res.set({ "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST", "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "600" });
 app.options("/enroll/wallet", (_req, res) => walletCors(res).sendStatus(204));
+// -- Identus holders (identusProvider.cjs) -----------------------------------
+// A tenant whose on-chain provider is "identus" enrolls a device key by a
+// credential presentation instead of a Didit device credential. The tenant's
+// Cloud Agent comes from IDENTUS_TENANTS (JSON: { "<tenant>": { "agent_url",
+// "public_url"?, "schema_id"?, "api_key_secret" } }); the API key is read from
+// the secret store at start. The issuer DID is the tenant's on-chain
+// identity.issuer_did, never configuration.
+const IDENTUS_TENANTS = (() => {
+  try { return JSON.parse(process.env.IDENTUS_TENANTS || "{}"); } catch { console.error("IDENTUS_TENANTS is not JSON; ignored"); return {}; }
+})();
+const identusAgents = new Map(); // tenant -> { agentUrl, publicUrl, schemaId, apiKey }
+const { createIdentusProvider, identusDocumentKey } = require("./identusProvider.cjs");
+
+async function tenantManifest(ledger, tenant) {
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  if (!rpc || !TENANT_ID.test(String(tenant))) return null;
+  try {
+    return (await ledgerQuery(rpc, `/-/tenant/${tenant}`)).manifest || null;
+  } catch (error) {
+    if (error.notFound) return null;
+    throw error;
+  }
+}
+
+function identusProviderFor(ledger) {
+  return createIdentusProvider({
+    agentFor: (tenant) => identusAgents.get(tenant) || null,
+    issuerDidFor: async (tenant) => (await tenantManifest(ledger, tenant))?.identity?.issuer_did || null,
+  });
+}
+
+// The scope as the chain checks it: a voting poll by its id (the voting core
+// verifies sha256(key || poll_id || identity_hash)); store entries by the full
+// "tenant/store/id". A poll must exist in that tenant on the ledger.
+async function identusScope(body) {
+  const { ledger, scope, voter_pub_key } = body || {};
+  if (typeof scope !== "string" || scope.length > 160 || typeof voter_pub_key !== "string" || !/^[0-9a-f]{64}$/.test(voter_pub_key)) return { error: "Invalid request", status: 400 };
+  const [tenant, core, id, extra] = scope.split("/");
+  if (extra !== undefined || !TENANT_ID.test(tenant || "") || !id || !/^[A-Za-z0-9._:-]{1,128}$/.test(id) || !TWO_LIST_LEDGERS[ledger]) return { error: "Invalid ledger scope", status: 400 };
+  let manifest;
+  try { manifest = await tenantManifest(ledger, tenant); } catch { return { error: "Ledger unavailable", status: 503 }; }
+  if (!scopeAllowed(manifest?.identity?.provider, core, id, "identus")) return { error: "This tenant's identity provider does not use this scope", code: "scope_refused", status: 403 };
+  if (core === "voting") {
+    try { await ledgerQuery(TWO_LIST_LEDGERS[ledger], `/${tenant}/voting/poll/${id}`); } catch (e) {
+      return e.notFound ? { error: "No such poll in this tenant", code: "scope_refused", status: 403 } : { error: "Ledger unavailable", status: 503 };
+    }
+  }
+  return { tenant, core, id, signedScope: core === "voting" ? id : scope };
+}
+
+app.post("/identus/presentation-request", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const s = await identusScope(req.body);
+  if (s.error) return res.status(s.status).json({ error: s.error, ...(s.code ? { code: s.code } : {}) });
+  try {
+    const out = await identusProviderFor(req.body.ledger).requestPresentation({ tenant: s.tenant, scope: req.body.scope, voterPubKey: req.body.voter_pub_key });
+    return res.json({ presentation_id: out.presentationId, invitation_url: out.invitationUrl });
+  } catch (e) {
+    if (e.code === "tenant_unconfigured") return res.status(403).json({ error: e.message, code: e.code });
+    console.error("identus presentation-request error:", e.message);
+    return res.status(503).json({ error: "Credential verification unavailable" });
+  }
+});
+
+app.post("/identus/attest", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const timestamp = new Date().toISOString();
+  const s = await identusScope(req.body);
+  if (s.error) return res.status(s.status).json({ error: s.error, ...(s.code ? { code: s.code } : {}) });
+  const { scope, voter_pub_key, presentation_id } = req.body;
+  if (typeof presentation_id !== "string" || !/^[0-9a-f-]{36}$/.test(presentation_id)) return res.status(400).json({ error: "presentation_id is required" });
+  let holderRef;
+  try {
+    holderRef = await identusProviderFor(req.body.ledger).verifiedHolder({ tenant: s.tenant, scope, voterPubKey: voter_pub_key, presentationId: presentation_id });
+  } catch (e) {
+    if (e.code === "not_verified" && e.pending) return res.status(202).json({ status: "pending" });
+    if (["not_verified", "challenge_mismatch", "no_credential", "revoked", "expired", "tenant_unconfigured"].includes(e.code)) {
+      await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: e.code, httpStatus: 403 });
+      return res.status(403).json({ error: e.message, code: e.code });
+    }
+    console.error("identus attest error:", e.message);
+    return res.status(503).json({ error: "Credential verification unavailable" });
+  }
+  const identityHash = require("./identityHash.cjs").identityHashOf(identusDocumentKey(s.tenant, holderRef), s.signedScope);
+  const digest = crypto.createHash("sha256").update(Buffer.from(`${voter_pub_key}${s.signedScope}${identityHash}`, "utf8")).digest();
+  const signature = crypto.sign(null, digest, PRIVATE_KEY_OBJ);
+  // As for /attest: the record says a key was signed for this tenant's scope, not whose.
+  await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: "signed", httpStatus: 200 });
+  return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, signed_scope: s.signedScope });
+});
+
 app.post("/enroll/wallet", async (req, res) => {
   walletCors(res);
   const { ledger, scope } = req.body || {};
@@ -1055,6 +1146,11 @@ async function start() {
   const tenantKeys = {};
   for (const [tenant, secretId] of Object.entries(parseTenantSecrets(process.env.DIDIT_TENANT_SECRETS))) tenantKeys[tenant] = await fetchDiditApiKey(secretId);
   diditKeys = createDiditKeys({ defaultKey: diditApiKey, tenantKeys });
+  for (const [tenant, c] of Object.entries(IDENTUS_TENANTS)) {
+    if (!TENANT_ID.test(tenant) || !c?.agent_url || !c.api_key_secret) { console.error(`IDENTUS_TENANTS: ${tenant} needs agent_url and api_key_secret; skipped`); continue; }
+    identusAgents.set(tenant, { agentUrl: c.agent_url, publicUrl: c.public_url || c.agent_url, schemaId: c.schema_id, apiKey: await cloud.secrets.get(c.api_key_secret) });
+  }
+  if (identusAgents.size) console.log(`Identus agents configured (keys never logged): ${[...identusAgents.keys()].join(", ")}`);
   console.log(`Didit API keys loaded from the secret store (never logged): default + ${diditKeys.tenants().length} consumer(s): ${diditKeys.tenants().join(", ") || "none"}`);
 
   const ohttp = require("./ohttp.cjs");
