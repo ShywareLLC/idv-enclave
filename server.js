@@ -963,17 +963,23 @@ async function admitTwoList(req, res) {
 // Browsers enroll directly (the consumer's server never sees the wallet
 // address); CORS for it is in browserCors.cjs.
 // -- Identus holders (identusProvider.cjs) -----------------------------------
-// A tenant whose on-chain provider is "identus" enrolls a device key by a
-// credential presentation instead of a Didit device credential. The tenant's
-// Cloud Agent comes from IDENTUS_TENANTS (JSON: { "<tenant>": { "agent_url",
-// "public_url"?, "schema_id"?, "api_key_secret" } }); the API key is read from
-// the secret store at start. The issuer DID is the tenant's on-chain
+// A tenant whose on-chain provider is "identus" admits a device key only when
+// both hold: the device is Didit-enrolled for this tenant (the same proof as
+// /attest, so new devices are approved by Didit, as everywhere), and the
+// person presents the tenant's membership credential issued to them. The
+// credential's holder_ref must be this person's recovery-scope identity_hash
+// (what the tenant's issuer keyed it to), so a lent or stolen wallet is
+// useless without its owner's enrolled device. identity_hash is the Didit
+// one, over the full "tenant/core/id" scope. The tenant's Cloud Agent comes
+// from IDENTUS_TENANTS (JSON: { "<tenant>": { "agent_url", "public_url"?,
+// "schema_id"?, "api_key_secret" } }); the API key is read from the secret
+// store at start. The issuer DID is the tenant's on-chain
 // identity.issuer_did, never configuration.
 const IDENTUS_TENANTS = (() => {
   try { return JSON.parse(process.env.IDENTUS_TENANTS || "{}"); } catch { console.error("IDENTUS_TENANTS is not JSON; ignored"); return {}; }
 })();
 const identusAgents = new Map(); // tenant -> { agentUrl, publicUrl, schemaId, apiKey }
-const { createIdentusProvider, identusDocumentKey } = require("./identusProvider.cjs");
+const { createIdentusProvider } = require("./identusProvider.cjs");
 
 async function tenantManifest(ledger, tenant) {
   const rpc = TWO_LIST_LEDGERS[ledger];
@@ -1033,6 +1039,14 @@ app.post("/identus/attest", async (req, res) => {
   if (s.error) return res.status(s.status).json({ error: s.error, ...(s.code ? { code: s.code } : {}) });
   const { scope, voter_pub_key, presentation_id } = req.body;
   if (typeof presentation_id !== "string" || !/^[0-9a-f-]{36}$/.test(presentation_id)) return res.status(400).json({ error: "presentation_id is required" });
+  const { tenantDevice, credentialIsTheirs } = require("./identusAdmission.cjs");
+  // The device: Didit-enrolled under this tenant's Didit application.
+  const documentKey = tenantDevice(db, s.tenant, req.body);
+  if (!documentKey) {
+    await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: "device_not_enrolled", httpStatus: 403 });
+    return res.status(403).json({ error: "This device isn't enrolled with Didit for this tenant, or the request is stale", code: "device_not_enrolled" });
+  }
+  // The credential: verified, unrevoked, and issued to this person.
   let holderRef;
   try {
     holderRef = await identusProviderFor(req.body.ledger).verifiedHolder({ tenant: s.tenant, scope, voterPubKey: voter_pub_key, presentationId: presentation_id });
@@ -1045,7 +1059,12 @@ app.post("/identus/attest", async (req, res) => {
     console.error("identus attest error:", e.message);
     return res.status(503).json({ error: "Credential verification unavailable" });
   }
-  const identityHash = require("./identityHash.cjs").identityHashOf(identusDocumentKey(s.tenant, holderRef), s.signedScope);
+  const { identityHashOf } = require("./identityHash.cjs");
+  if (!credentialIsTheirs(documentKey, s.tenant, holderRef)) {
+    await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: "credential_not_yours", httpStatus: 403 });
+    return res.status(403).json({ error: "This credential was issued to someone else", code: "credential_not_yours" });
+  }
+  const identityHash = identityHashOf(documentKey, scope);
   const digest = crypto.createHash("sha256").update(Buffer.from(`${voter_pub_key}${s.signedScope}${identityHash}`, "utf8")).digest();
   const signature = crypto.sign(null, digest, PRIVATE_KEY_OBJ);
   // As for /attest: the record says a key was signed for this tenant's scope, not whose.

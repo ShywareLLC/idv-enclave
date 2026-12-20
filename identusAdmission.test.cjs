@@ -1,0 +1,50 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const Database = require("better-sqlite3");
+const g = require("./voteShareGrants.cjs");
+const enclave = crypto.generateKeyPairSync("ed25519");
+require("./identityHash.cjs").configureIdentityHash(enclave.privateKey);
+const { identityHashOf } = require("./identityHash.cjs");
+const { tenantDevice, credentialIsTheirs } = require("./identusAdmission.cjs");
+
+const NOW = Date.parse("2026-12-20T15:00:00Z");
+const SECRET = "1".repeat(64), IDKEY = "2".repeat(64), PUB = "3".repeat(64), DEVICE = "00000000-0000-4000-8000-000000000001";
+const SCOPE = "bigglom/voting/p1";
+
+function dbWith(userId, documentKey = "P:USA:X123") {
+  const db = new Database(":memory:");
+  g.installVoteShareRoutes({ post() {}, get() {}, options() {} }, { db, privateKey: enclave.privateKey });
+  db.prepare("INSERT INTO device_secrets(device_id, firebase_uid, secret_hex, created_at, document_ct) VALUES (?,?,?,?,?)")
+    .run(DEVICE, userId, SECRET, new Date(NOW).toISOString(), g.sealDocument(IDKEY, documentKey));
+  return db;
+}
+function body(userId, over = {}) {
+  const timestamp = new Date(NOW).toISOString();
+  const mac = g.hmacHex(SECRET, g.ballotKeyRequestMessage(userId, DEVICE, PUB, over.scope ?? SCOPE, timestamp));
+  return { user_id: userId, device_id: DEVICE, voter_pub_key: PUB, scope: SCOPE, timestamp, mac, identity_key: IDKEY, ...over };
+}
+
+test("a device Didit-enrolled for this tenant yields the person's document key", () => {
+  const db = dbWith("bigglom:u1");
+  assert.equal(tenantDevice(db, "bigglom", body("bigglom:u1"), NOW), "P:USA:X123");
+});
+
+test("refused: another tenant's device, a MAC for another scope, a stale request, a wrong identity key", () => {
+  assert.equal(tenantDevice(dbWith("u1"), "bigglom", body("u1"), NOW), null);                       // Thumbprint's unprefixed account
+  assert.equal(tenantDevice(dbWith("vaults-biz:u1"), "bigglom", body("vaults-biz:u1"), NOW), null);
+  const db = dbWith("bigglom:u1");
+  const other = body("bigglom:u1", { scope: "bigglom/voting/p2" });
+  assert.equal(tenantDevice(db, "bigglom", { ...other, scope: SCOPE }, NOW), null);
+  assert.equal(tenantDevice(db, "bigglom", body("bigglom:u1"), NOW + g.MAX_SKEW_MS + 1000), null);
+  assert.equal(tenantDevice(db, "bigglom", { ...body("bigglom:u1"), identity_key: "4".repeat(64) }, NOW), null);
+});
+
+test("the credential must carry this person's recovery-scope identity_hash", () => {
+  const mine = identityHashOf("P:USA:X123", "bigglom/recovery/holder");
+  assert.equal(credentialIsTheirs("P:USA:X123", "bigglom", mine), true);
+  assert.equal(credentialIsTheirs("P:USA:Y999", "bigglom", mine), false);              // lent to someone else
+  assert.equal(credentialIsTheirs("P:USA:X123", "keybox", mine), false);               // another tenant
+  assert.equal(credentialIsTheirs("P:USA:X123", "bigglom", "nope"), false);
+});
