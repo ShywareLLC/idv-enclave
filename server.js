@@ -252,6 +252,9 @@ if (existingSchema && existingSchema.sql && !existingSchema.sql.includes("PRIMAR
 // -- Didit API key: fetched once via instance-principal auth, kept only in
 // memory, never logged, never returned by any endpoint. ---------------------
 let diditApiKey = null;
+// Per-consumer Didit applications (diditKeys.cjs): DIDIT_TENANT_SECRETS names
+// one OCI secret per tenant; each key is fetched once at start, like the default.
+let diditKeys = null;
 let instancePrincipalProvider = null;
 
 async function getInstancePrincipalProvider() {
@@ -261,10 +264,10 @@ async function getInstancePrincipalProvider() {
   return instancePrincipalProvider;
 }
 
-async function fetchDiditApiKey() {
+async function fetchDiditApiKey(secretId = DIDIT_SECRET_OCID) {
   const provider = await getInstancePrincipalProvider();
   const client = new SecretsClient({ authenticationDetailsProvider: provider });
-  const response = await client.getSecretBundle({ secretId: DIDIT_SECRET_OCID });
+  const response = await client.getSecretBundle({ secretId });
   const base64Content = response.secretBundle.secretBundleContent.content;
   return Buffer.from(base64Content, "base64").toString("utf8");
 }
@@ -313,9 +316,10 @@ const auditChain = require("./auditChain.cjs").createAuditChain(db, {
 // populist.js's own session-creation call (POST /v2/session/) already uses
 // x-api-key correctly, which is why verification itself worked while this
 // independent re-check never could.
-async function checkDiditSession(sessionId) {
+// userId (optional): the caller's "<tenant>:<uid>" picks that consumer's key.
+async function checkDiditSession(sessionId, userId) {
   const res = await fetch(`https://verification.didit.me/v3/session/${encodeURIComponent(sessionId)}/decision/`, {
-    headers: { "x-api-key": diditApiKey }
+    headers: { "x-api-key": userId === undefined ? diditApiKey : diditKeys.keyFor(userId) }
   });
   if (!res.ok) {
     throw new Error(`Didit API returned ${res.status}`);
@@ -1103,7 +1107,11 @@ const OHTTP_INNER_PORT = Number(process.env.OHTTP_INNER_PORT || 8444);
 
 async function start() {
   diditApiKey = await fetchDiditApiKey();
-  console.log("Didit API key loaded via instance-principal auth (never logged).");
+  const { createDiditKeys, parseTenantSecrets } = require("./diditKeys.cjs");
+  const tenantKeys = {};
+  for (const [tenant, secretId] of Object.entries(parseTenantSecrets(process.env.DIDIT_TENANT_SECRETS))) tenantKeys[tenant] = await fetchDiditApiKey(secretId);
+  diditKeys = createDiditKeys({ defaultKey: diditApiKey, tenantKeys });
+  console.log(`Didit API keys loaded via instance-principal auth (never logged): default + ${diditKeys.tenants().length} consumer(s): ${diditKeys.tenants().join(", ") || "none"}`);
 
   const ohttp = require("./ohttp.cjs");
   const ohttpKey = await ohttp.deriveGatewayKey(PRIVATE_KEY_OBJ);

@@ -182,7 +182,7 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
     }
     let decision;
     try {
-      decision = await checkDiditSession(session_id);
+      decision = await checkDiditSession(session_id, user_id);
     } catch {
       return res.status(503).json({ error: "Identity verification unavailable" });
     }
