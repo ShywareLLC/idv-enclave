@@ -341,6 +341,7 @@ const PUBLICATION_ADMISSION_SECRET = process.env.PUBLICATION_ADMISSION_SECRET;
 
 const app = express();
 app.use(express.json({ limit: "2mb" }));
+app.use(require("./browserCors.cjs").browserCors);
 
 // GET /audit-log/head -- the latest audit-chain head, signed with the
 // enclave's key (message: "shyware-audit-head-v1\n<seq>\n<head>\n<at>").
@@ -960,9 +961,7 @@ async function admitTwoList(req, res) {
 // the wallet's own signature proves ownership; only for tenants whose
 // on-chain manifest names the wallet provider. Self-authenticating like /attest.
 // Browsers enroll directly (the consumer's server never sees the wallet
-// address): CORS for this one self-authenticating route, no credentials.
-const walletCors = (res) => res.set({ "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST", "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "600" });
-app.options("/enroll/wallet", (_req, res) => walletCors(res).sendStatus(204));
+// address); CORS for it is in browserCors.cjs.
 // -- Identus holders (identusProvider.cjs) -----------------------------------
 // A tenant whose on-chain provider is "identus" enrolls a device key by a
 // credential presentation instead of a Didit device credential. The tenant's
@@ -1055,7 +1054,6 @@ app.post("/identus/attest", async (req, res) => {
 });
 
 app.post("/enroll/wallet", async (req, res) => {
-  walletCors(res);
   const { ledger, scope } = req.body || {};
   const tenant = typeof scope === "string" ? scope.split("/")[0] : "";
   if (!TWO_LIST_LEDGERS[ledger] || !TENANT_ID.test(tenant)) return res.status(400).json({ error: "Invalid enrollment request" });
