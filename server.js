@@ -32,9 +32,9 @@ const fs = require("fs");
 const path = require("path");
 const { spawnSync } = require("child_process");
 const Database = require("better-sqlite3");
-const common = require("oci-common");
-const { SecretsClient } = require("oci-secrets");
-const { ObjectStorageClient } = require("oci-objectstorage");
+// Secrets and objects by cloud (cloudAdapters.cjs): SECRETS_BACKEND oci|aws|gcp|env,
+// STORAGE_BACKEND oci|s3. Defaults are OCI, as deployed.
+const cloud = require("./cloudAdapters.cjs").fromEnv();
 
 const KEY_DIR = "/etc/populist-idv-enclave";
 const PRIV_KEY_PATH = path.join(KEY_DIR, "enclave_ed25519.pem");
@@ -43,17 +43,19 @@ const POLL_PRIV_KEY_PATH = path.join(KEY_DIR, "enclave_poll_rsa.pem");
 const POLL_PUB_KEY_PATH = path.join(KEY_DIR, "enclave_poll_rsa_pub.pem");
 const DB_PATH = path.join(KEY_DIR, "consumed-sessions.db");
 
-const DIDIT_SECRET_OCID = process.env.DIDIT_SECRET_OCID;
-if (!DIDIT_SECRET_OCID) {
-  console.error("DIDIT_SECRET_OCID env var is required");
+// The default Didit key's secret reference for SECRETS_BACKEND (an OCID on OCI).
+// DIDIT_SECRET_OCID is its earlier name.
+const DIDIT_SECRET = process.env.DIDIT_SECRET || process.env.DIDIT_SECRET_OCID;
+if (!DIDIT_SECRET) {
+  console.error("DIDIT_SECRET env var is required");
   process.exit(1);
 }
 
 const AUDIT_LOG_SHARED_SECRET = process.env.AUDIT_LOG_SHARED_SECRET;
 const AUDIT_LOG_NAMESPACE = process.env.AUDIT_LOG_NAMESPACE;
 const AUDIT_LOG_BUCKET = process.env.AUDIT_LOG_BUCKET;
-if (!AUDIT_LOG_SHARED_SECRET || !AUDIT_LOG_NAMESPACE || !AUDIT_LOG_BUCKET) {
-  console.error("AUDIT_LOG_SHARED_SECRET, AUDIT_LOG_NAMESPACE, and AUDIT_LOG_BUCKET env vars are required");
+if (!AUDIT_LOG_SHARED_SECRET || !AUDIT_LOG_BUCKET || ((process.env.STORAGE_BACKEND || "oci") === "oci" && !AUDIT_LOG_NAMESPACE)) {
+  console.error("AUDIT_LOG_SHARED_SECRET and AUDIT_LOG_BUCKET env vars are required (and AUDIT_LOG_NAMESPACE on OCI)");
   process.exit(1);
 }
 
@@ -249,55 +251,26 @@ if (existingSchema && existingSchema.sql && !existingSchema.sql.includes("PRIMAR
   console.log("Migration complete.");
 }
 
-// -- Didit API key: fetched once via instance-principal auth, kept only in
-// memory, never logged, never returned by any endpoint. ---------------------
+// -- Didit API keys: fetched once from the secret store at start, kept only
+// in memory, never logged, never returned by any endpoint. ------------------
 let diditApiKey = null;
 // Per-consumer Didit applications (diditKeys.cjs): DIDIT_TENANT_SECRETS names
-// one OCI secret per tenant; each key is fetched once at start, like the default.
+// one secret per tenant; each key is fetched once at start, like the default.
 let diditKeys = null;
-let instancePrincipalProvider = null;
 
-async function getInstancePrincipalProvider() {
-  if (!instancePrincipalProvider) {
-    instancePrincipalProvider = await new common.InstancePrincipalsAuthenticationDetailsProviderBuilder().build();
-  }
-  return instancePrincipalProvider;
+async function fetchDiditApiKey(ref = DIDIT_SECRET) {
+  return cloud.secrets.get(ref);
 }
 
-async function fetchDiditApiKey(secretId = DIDIT_SECRET_OCID) {
-  const provider = await getInstancePrincipalProvider();
-  const client = new SecretsClient({ authenticationDetailsProvider: provider });
-  const response = await client.getSecretBundle({ secretId });
-  const base64Content = response.secretBundle.secretBundleContent.content;
-  return Buffer.from(base64Content, "base64").toString("utf8");
-}
-
-// -- Object Storage client for the audit log, same instance-principal
-// identity as above -- no static access key/secret exists for this. --------
-let objectStorageClient = null;
-
-async function getObjectStorageClient() {
-  if (!objectStorageClient) {
-    const provider = await getInstancePrincipalProvider();
-    objectStorageClient = new ObjectStorageClient({ authenticationDetailsProvider: provider });
-  }
-  return objectStorageClient;
-}
+// -- Object store buckets: the audit log, and App Attest device keys. -------
+const auditBucket = cloud.objects(AUDIT_LOG_BUCKET);
 
 // Every audit record goes through this chain (auditChain.cjs): the bucket's
 // records must reproduce the signed head the TSA witness timestamps.
 const auditChain = require("./auditChain.cjs").createAuditChain(db, {
   privateKey: PRIVATE_KEY_OBJ,
   async put({ objectName, body, contentType, opcMeta }) {
-    const client = await getObjectStorageClient();
-    await client.putObject({
-      namespaceName: AUDIT_LOG_NAMESPACE,
-      bucketName: AUDIT_LOG_BUCKET,
-      objectName,
-      putObjectBody: body,
-      contentType,
-      opcMeta
-    });
+    await auditBucket.put(objectName, body, { contentType, metadata: opcMeta });
   }
 });
 
@@ -619,7 +592,6 @@ app.post("/sign-poll-create", async (req, res) => {
 // commingles with /attest's or /audit-log's records.
 async function logPollCreateRequest(record) {
   try {
-    const client = await getObjectStorageClient();
     const requestId = crypto.randomUUID();
     await auditChain.append(`poll-create-requests/${record.timestamp}-${requestId}.json`, JSON.stringify({ requestId, ...record }));
   } catch (err) {
@@ -649,13 +621,7 @@ function deviceKeyObjectName(keyId) {
   return `device-keys/${encodeURIComponent(keyId)}.json`;
 }
 
-async function streamToBuffer(readable) {
-  const chunks = [];
-  for await (const chunk of readable) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks);
-}
+const deviceKeyBucket = cloud.objects(DEVICE_KEY_BUCKET);
 
 app.post("/register-device", async (req, res) => {
   if (!deviceKeyAuthorized(req)) {
@@ -674,14 +640,9 @@ app.post("/register-device", async (req, res) => {
   }
 
   try {
-    const client = await getObjectStorageClient();
-    await client.putObject({
-      namespaceName: AUDIT_LOG_NAMESPACE,
-      bucketName: DEVICE_KEY_BUCKET,
-      objectName: deviceKeyObjectName(keyId),
-      putObjectBody: Buffer.from(JSON.stringify({ keyId, pubKeyDER, registeredAt: new Date().toISOString() })),
-      contentType: "application/json"
-    });
+    await deviceKeyBucket.put(deviceKeyObjectName(keyId),
+      Buffer.from(JSON.stringify({ keyId, pubKeyDER, registeredAt: new Date().toISOString() })),
+      { contentType: "application/json" });
     res.json({ success: true });
   } catch (err) {
     console.error("register-device error:", err.message);
@@ -695,18 +656,12 @@ app.get("/device-key/:keyId", async (req, res) => {
   }
 
   try {
-    const client = await getObjectStorageClient();
-    const response = await client.getObject({
-      namespaceName: AUDIT_LOG_NAMESPACE,
-      bucketName: DEVICE_KEY_BUCKET,
-      objectName: deviceKeyObjectName(req.params.keyId)
-    });
-    const body = await streamToBuffer(response.value);
-    res.json(JSON.parse(body.toString("utf8")));
-  } catch (err) {
-    if (err.statusCode === 404) {
+    const body = await deviceKeyBucket.get(deviceKeyObjectName(req.params.keyId));
+    if (!body) {
       return res.status(404).json({ error: `key ${req.params.keyId} not registered` });
     }
+    res.json(JSON.parse(body.toString("utf8")));
+  } catch (err) {
     console.error("device-key lookup error:", err.message);
     res.status(500).json({ error: "internal error" });
   }
@@ -718,21 +673,11 @@ app.delete("/device-key/:keyId", async (req, res) => {
   }
 
   try {
-    const client = await getObjectStorageClient();
-    await client.deleteObject({
-      namespaceName: AUDIT_LOG_NAMESPACE,
-      bucketName: DEVICE_KEY_BUCKET,
-      objectName: deviceKeyObjectName(req.params.keyId)
-    });
+    // Deleting an already-gone key succeeds (the adapter treats a missing
+    // object as done, as de-registering it is).
+    await deviceKeyBucket.del(deviceKeyObjectName(req.params.keyId));
     res.json({ success: true });
   } catch (err) {
-    // Verified against a real bucket, not assumed: deleteObject throws 404
-    // (ObjectNotFound) rather than succeeding silently when the object is
-    // already gone. De-registering an already-gone key isn't an error for
-    // the caller, so treat 404 here as the success it functionally is.
-    if (err.statusCode === 404) {
-      return res.json({ success: true });
-    }
     console.error("device-key delete error:", err.message);
     res.status(500).json({ error: "internal error" });
   }
@@ -755,7 +700,6 @@ app.delete("/device-key/:keyId", async (req, res) => {
 // populist.js forwards via /audit-log.
 async function logAttestRequest(record) {
   try {
-    const client = await getObjectStorageClient();
     const requestId = crypto.randomUUID();
     await auditChain.append(`attest-requests/${record.timestamp}-${requestId}.json`, JSON.stringify({ requestId, ...record }));
   } catch (err) {
@@ -915,8 +859,8 @@ app.post("/verification/attest", async (req, res) => {
 const reconciliationPublicKey = process.env.RECONCILIATION_PUBLIC_KEY_HEX ? crypto.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),Buffer.from(process.env.RECONCILIATION_PUBLIC_KEY_HEX,"hex")]),type:"spki",format:"der"}) : null;
 require('./voteRecovery.cjs').installVoteRecovery({app, db,
  authorize: req => Boolean(PUBLICATION_ADMISSION_SECRET) && timingSafeEqual((req.get('authorization') || '').replace(/^Bearer /,''), PUBLICATION_ADMISSION_SECRET),
- checkDiditSession, documentIdentityHash, extractFirebaseUidFromVendorData, getObjectStorageClient,
- namespace: AUDIT_LOG_NAMESPACE, bucket: AUDIT_LOG_BUCKET, relayBaseURL: RELAY_BASE_URL,
+ checkDiditSession, documentIdentityHash, extractFirebaseUidFromVendorData,
+ relayBaseURL: RELAY_BASE_URL,
  getApiKey: () => diditApiKey, privateKey: PRIVATE_KEY_OBJ, workflowID: process.env.RECOVERY_BIOMETRIC_WORKFLOW_ID,
 });
 
@@ -1111,7 +1055,7 @@ async function start() {
   const tenantKeys = {};
   for (const [tenant, secretId] of Object.entries(parseTenantSecrets(process.env.DIDIT_TENANT_SECRETS))) tenantKeys[tenant] = await fetchDiditApiKey(secretId);
   diditKeys = createDiditKeys({ defaultKey: diditApiKey, tenantKeys });
-  console.log(`Didit API keys loaded via instance-principal auth (never logged): default + ${diditKeys.tenants().length} consumer(s): ${diditKeys.tenants().join(", ") || "none"}`);
+  console.log(`Didit API keys loaded from the secret store (never logged): default + ${diditKeys.tenants().length} consumer(s): ${diditKeys.tenants().join(", ") || "none"}`);
 
   const ohttp = require("./ohttp.cjs");
   const ohttpKey = await ohttp.deriveGatewayKey(PRIVATE_KEY_OBJ);

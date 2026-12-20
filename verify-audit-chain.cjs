@@ -1,23 +1,25 @@
 #!/usr/bin/env node
 // Checks the audit bucket against a witnessed head (auditChain.cjs).
 //
-//   node verify-audit-chain.cjs --namespace <ns> --bucket <bucket> --head <witnessed head .json> [--pubkey <enclave Ed25519 hex>]
+//   node verify-audit-chain.cjs --bucket <bucket> --head <witnessed head .json> [--pubkey <enclave Ed25519 hex>]
+//        [--backend oci|s3] [--namespace <ns> (oci)] [--endpoint <url> (s3)]
 //
 // The head file is the payload the TSA witness timestamped (tsa-witness-evidence,
 // enclave-audit-seq<N>.json): { seq, head, at, signature }. Reads every object
-// carrying opc-meta-chain-seq with the caller's OCI credentials (~/.oci/config),
+// carrying chain-seq metadata with the caller's own credentials (~/.oci/config on
+// OCI; the default AWS credential chain on S3),
 // recomputes the chain up to that seq and reports whether it reproduces the
 // head. Objects written before the chain existed carry no sequence and are
 // outside it.
 const crypto = require("node:crypto");
 const fs = require("node:fs");
-const common = require("oci-common");
-const objectstorage = require("oci-objectstorage");
+const { createObjectStore } = require("./cloudAdapters.cjs");
 const { recomputeHead, headMessage } = require("./auditChain.cjs");
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []));
-if (!args.namespace || !args.bucket || !args.head) {
-  console.error("usage: verify-audit-chain.cjs --namespace <ns> --bucket <bucket> --head <head.json> [--pubkey <hex>]");
+const backend = args.backend || "oci";
+if (!args.bucket || !args.head || (backend === "oci" && !args.namespace)) {
+  console.error("usage: verify-audit-chain.cjs --bucket <bucket> --head <head.json> [--pubkey <hex>] [--backend oci|s3] [--namespace <ns>] [--endpoint <url>]");
   process.exit(2);
 }
 
@@ -29,22 +31,14 @@ async function main() {
     console.log(`head signature: ${ok ? "valid" : "INVALID"}`);
     if (!ok) process.exit(1);
   }
-  const client = new objectstorage.ObjectStorageClient({ authenticationDetailsProvider: new common.ConfigFileAuthenticationDetailsProvider() });
+  const bucket = createObjectStore(backend, { namespace: args.namespace, auth: "config", endpoint: args.endpoint, region: process.env.AWS_REGION })(args.bucket);
   const objects = [];
-  let start;
-  do {
-    const page = await client.listObjects({ namespaceName: args.namespace, bucketName: args.bucket, start });
-    for (const { name } of page.listObjects.objects) {
-      const got = await client.getObject({ namespaceName: args.namespace, bucketName: args.bucket, objectName: name });
-      // The SDK reports metadata with its header prefix on reads (opc-meta-chain-seq).
-      const seq = Number(got.opcMeta?.["opc-meta-chain-seq"] ?? got.opcMeta?.["chain-seq"]);
-      if (!Number.isInteger(seq) || seq < 1 || seq > witnessed.seq) continue;
-      const chunks = [];
-      for await (const chunk of got.value) chunks.push(Buffer.from(chunk));
-      objects.push({ objectName: name, body: Buffer.concat(chunks), seq });
-    }
-    start = page.listObjects.nextStartWith;
-  } while (start);
+  for await (const name of bucket.list()) {
+    const got = await bucket.getWithMetadata(name);
+    const seq = Number(got?.metadata?.["chain-seq"]);
+    if (!Number.isInteger(seq) || seq < 1 || seq > witnessed.seq) continue;
+    objects.push({ objectName: name, body: got.body, seq });
+  }
   try {
     const computed = recomputeHead(objects);
     const ok = computed.seq === witnessed.seq && computed.head === witnessed.head;

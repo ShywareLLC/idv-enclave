@@ -3,7 +3,7 @@ const {createRecoveryApproval,approvedBiometricDecision}=require('./recoveryAuth
 const recoveryDeviceLabel=key=>key+'-freedom';
 const ownerHash=(key,poll)=>crypto.createHash('sha256').update('partition-migration-auth:'+key+':'+poll).digest('hex');
 async function streamBytes(stream,maximum){let chunks=[],size=0;for await(const chunk of stream){const b=Buffer.from(chunk);size+=b.length;if(size>maximum)throw Error('Provider record too large');chunks.push(b)}return Buffer.concat(chunks)}
-function installVoteRecovery({app,db,authorize,checkDiditSession,documentIdentityHash,extractFirebaseUidFromVendorData,getObjectStorageClient,namespace,bucket,relayBaseURL,getApiKey,privateKey,workflowID}) {
+function installVoteRecovery({app,db,authorize,checkDiditSession,documentIdentityHash,extractFirebaseUidFromVendorData,relayBaseURL,getApiKey,privateKey,workflowID}) {
  db.exec(`CREATE TABLE IF NOT EXISTS vote_recovery_sessions(session_id TEXT PRIMARY KEY,enrollment_session_id TEXT NOT NULL,poll_id TEXT NOT NULL,voter_pub_key TEXT NOT NULL,user_id TEXT NOT NULL,created_at INTEGER NOT NULL,operation_hash TEXT);
  CREATE TABLE IF NOT EXISTS recovered_vote_devices(poll_id TEXT NOT NULL,identity_hash TEXT NOT NULL,voter_pub_key TEXT NOT NULL,owner_hash TEXT NOT NULL,key_label TEXT NOT NULL,PRIMARY KEY(poll_id,identity_hash,voter_pub_key));
  CREATE TABLE IF NOT EXISTS authorized_vote_devices(poll_id TEXT NOT NULL,identity_hash TEXT NOT NULL,voter_pub_key TEXT NOT NULL,PRIMARY KEY(poll_id,identity_hash,voter_pub_key));`);

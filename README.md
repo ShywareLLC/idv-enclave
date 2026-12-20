@@ -71,14 +71,22 @@ per the docs page above.
 
 ## Configuration (all via environment, nothing hardcoded)
 
+The service is not tied to OCI: the protocol code is plain Node and the
+hardware report is AMD SEV-SNP's own, so it runs on any SEV-SNP VM (OCI, AWS,
+Google Cloud, Azure). Only secrets and object storage differ by cloud, behind
+`cloudAdapters.cjs`.
+
 | Variable | Purpose |
 |---|---|
-| `DIDIT_SECRET_OCID` | OCI Vault secret OCID holding the Didit API key (fetched via instance-principal auth, kept in memory only, never logged) |
+| `SECRETS_BACKEND` (default `oci`) | Where secrets live: `oci` (Vault, instance principal), `aws` (Secrets Manager, instance role; install `@aws-sdk/client-secrets-manager`), `gcp` (Secret Manager via the metadata server, no SDK) or `env` (development). See `cloudAdapters.cjs` |
+| `STORAGE_BACKEND` (default `oci`) | Where audit records and device keys live: `oci` (Object Storage, instance principal) or `s3` (S3, or R2/MinIO with `S3_ENDPOINT`; install `@aws-sdk/client-s3`). `AWS_REGION` applies to both AWS backends |
+| `DIDIT_SECRET` (formerly `DIDIT_SECRET_OCID`) | The default Didit API key's secret reference for `SECRETS_BACKEND` (an OCID, ARN or `projects/<p>/secrets/<s>`); fetched once, kept in memory only, never logged |
+| `DIDIT_TENANT_SECRETS` | Optional. `tenant=ref,...`: one Didit application per consumer, selected by the `<tenant>:` prefix of the session's user id (`diditKeys.cjs`) |
 | `AUDIT_LOG_SHARED_SECRET` | Bearer secret gating `POST /audit-log` |
-| `AUDIT_LOG_NAMESPACE`, `AUDIT_LOG_BUCKET` | OCI Object Storage target for audit records |
+| `AUDIT_LOG_BUCKET`, `AUDIT_LOG_NAMESPACE` (OCI only) | Object store target for audit records |
 | `POLL_SIGNING_SHARED_SECRET` | Bearer secret gating `POST /sign-poll-create` |
 | `DEVICE_KEY_SHARED_SECRET` | Bearer secret gating the three `/register-device` / `/device-key` endpoints |
-| `DEVICE_KEY_BUCKET` | OCI Object Storage bucket for device-key records (same namespace as `AUDIT_LOG_NAMESPACE`, separate bucket -- see above) |
+| `DEVICE_KEY_BUCKET` | Bucket for device-key records (separate from the audit bucket -- see above) |
 | `PUBLICATION_ADMISSION_SECRET` | Dedicated bearer credential for the private relay-to-authority admission path; configured only for separated publication |
 | `PORT` (default `8443`), `TLS_KEY_PATH`, `TLS_CERT_PATH` | Listen config; runs plain HTTP if TLS paths aren't set (put a TLS-terminating proxy in front in that case) |
 | `RELAY_BASE_URL` | Optional. The relay's own base URL (e.g. `https://admin.yourdomain.com`), used by `/attest`'s replay-guard grace window to check whether a poll is still open before letting a different key take over an already-consumed `(session_id, poll_id)` slot. If unset, the grace window simply never opens -- a slot locks permanently on the first key it sees, same as before this feature existed. Not required for the service's core guarantee. |
