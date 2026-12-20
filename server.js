@@ -979,7 +979,8 @@ const IDENTUS_TENANTS = (() => {
   try { return JSON.parse(process.env.IDENTUS_TENANTS || "{}"); } catch { console.error("IDENTUS_TENANTS is not JSON; ignored"); return {}; }
 })();
 const identusAgents = new Map(); // tenant -> { agentUrl, publicUrl, schemaId, apiKey }
-const { createIdentusProvider } = require("./identusProvider.cjs");
+const { createIdentusProvider, newChallenge } = require("./identusProvider.cjs");
+const identusChallenges = require("./identusAdmission.cjs").createChallengeStore(db);
 
 async function tenantManifest(ledger, tenant) {
   const rpc = TWO_LIST_LEDGERS[ledger];
@@ -1023,7 +1024,9 @@ app.post("/identus/presentation-request", async (req, res) => {
   const s = await identusScope(req.body);
   if (s.error) return res.status(s.status).json({ error: s.error, ...(s.code ? { code: s.code } : {}) });
   try {
-    const out = await identusProviderFor(req.body.ledger).requestPresentation({ tenant: s.tenant, scope: req.body.scope, voterPubKey: req.body.voter_pub_key });
+    const challenge = newChallenge();
+    const out = await identusProviderFor(req.body.ledger).requestPresentation({ tenant: s.tenant, challenge });
+    identusChallenges.put({ presentationId: out.presentationId, challenge, tenant: s.tenant, scope: req.body.scope, voterPubKey: req.body.voter_pub_key });
     return res.json({ presentation_id: out.presentationId, invitation_url: out.invitationUrl });
   } catch (e) {
     if (e.code === "tenant_unconfigured") return res.status(403).json({ error: e.message, code: e.code });
@@ -1047,11 +1050,14 @@ app.post("/identus/attest", async (req, res) => {
     return res.status(403).json({ error: "This device isn't enrolled with Didit for this tenant, or the request is stale", code: "device_not_enrolled" });
   }
   // The credential: verified, unrevoked, and issued to this person.
+  const challenge = identusChallenges.get({ presentationId: presentation_id, tenant: s.tenant, scope, voterPubKey: voter_pub_key });
+  if (!challenge) return res.status(403).json({ error: "No open proof request for this key and scope; ask for a new one", code: "challenge_mismatch" });
   let holderRef;
   try {
-    holderRef = await identusProviderFor(req.body.ledger).verifiedHolder({ tenant: s.tenant, scope, voterPubKey: voter_pub_key, presentationId: presentation_id });
+    holderRef = await identusProviderFor(req.body.ledger).verifiedHolder({ tenant: s.tenant, presentationId: presentation_id, challenge });
   } catch (e) {
     if (e.code === "not_verified" && e.pending) return res.status(202).json({ status: "pending" });
+    identusChallenges.drop(presentation_id);
     if (["not_verified", "challenge_mismatch", "holder_mismatch", "no_credential", "revoked", "expired", "tenant_unconfigured"].includes(e.code)) {
       await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: e.code, httpStatus: 403 });
       return res.status(403).json({ error: e.message, code: e.code });
@@ -1059,6 +1065,7 @@ app.post("/identus/attest", async (req, res) => {
     console.error("identus attest error:", e.message);
     return res.status(503).json({ error: "Credential verification unavailable" });
   }
+  identusChallenges.drop(presentation_id); // one answer per proof request
   const { identityHashOf } = require("./identityHash.cjs");
   if (!credentialIsTheirs(documentKey, s.tenant, holderRef)) {
     await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: "credential_not_yours", httpStatus: 403 });

@@ -11,6 +11,11 @@
 //     identity_hash for "<tenant>/recovery/holder", the scope the tenant's
 //     issuer keyed the credential to (SDK credentialRecovery).
 //
+//   createChallengeStore: what each proof request's random challenge stands
+//     for (tenant, scope, device key), kept only here and deleted once used or
+//     after 15 minutes. The tenant's agent sees just the random value, so its
+//     records can't be matched to a key on the ledger or to a poll.
+//
 // So new devices are approved by Didit, as on every tenant, and the
 // credential only says the organization admits this person.
 
@@ -37,4 +42,29 @@ function credentialIsTheirs(documentKey, tenant, holderRef) {
   return given.length === expected.length && crypto.timingSafeEqual(given, expected);
 }
 
-module.exports = { tenantDevice, credentialIsTheirs };
+const CHALLENGE_TTL_MS = 15 * 60 * 1000;
+
+function createChallengeStore(db, now = () => Date.now()) {
+  db.exec(`CREATE TABLE IF NOT EXISTS identus_challenges (
+    presentation_id TEXT PRIMARY KEY, challenge TEXT NOT NULL, tenant TEXT NOT NULL,
+    scope TEXT NOT NULL, voter_pub_key TEXT NOT NULL, created_at INTEGER NOT NULL)`);
+  const prune = () => db.prepare("DELETE FROM identus_challenges WHERE created_at < ?").run(now() - CHALLENGE_TTL_MS);
+  return {
+    put({ presentationId, challenge, tenant, scope, voterPubKey }) {
+      prune();
+      db.prepare("INSERT OR REPLACE INTO identus_challenges VALUES (?,?,?,?,?,?)").run(presentationId, challenge, tenant, scope, voterPubKey, now());
+    },
+    /** The challenge for this request, or null if it was issued for another tenant, scope or key, or has expired. */
+    get({ presentationId, tenant, scope, voterPubKey }) {
+      prune();
+      const row = db.prepare("SELECT * FROM identus_challenges WHERE presentation_id = ?").get(presentationId);
+      if (!row || row.tenant !== tenant || row.scope !== scope || row.voter_pub_key !== voterPubKey) return null;
+      return row.challenge;
+    },
+    drop(presentationId) {
+      db.prepare("DELETE FROM identus_challenges WHERE presentation_id = ?").run(presentationId);
+    },
+  };
+}
+
+module.exports = { tenantDevice, credentialIsTheirs, createChallengeStore, CHALLENGE_TTL_MS };

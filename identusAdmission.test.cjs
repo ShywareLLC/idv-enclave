@@ -7,7 +7,7 @@ const g = require("./voteShareGrants.cjs");
 const enclave = crypto.generateKeyPairSync("ed25519");
 require("./identityHash.cjs").configureIdentityHash(enclave.privateKey);
 const { identityHashOf } = require("./identityHash.cjs");
-const { tenantDevice, credentialIsTheirs } = require("./identusAdmission.cjs");
+const { tenantDevice, credentialIsTheirs, createChallengeStore, CHALLENGE_TTL_MS } = require("./identusAdmission.cjs");
 
 const NOW = Date.parse("2026-12-20T15:00:00Z");
 const SECRET = "1".repeat(64), IDKEY = "2".repeat(64), PUB = "3".repeat(64), DEVICE = "00000000-0000-4000-8000-000000000001";
@@ -47,4 +47,20 @@ test("the credential must carry this person's recovery-scope identity_hash", () 
   assert.equal(credentialIsTheirs("P:USA:Y999", "bigglom", mine), false);              // lent to someone else
   assert.equal(credentialIsTheirs("P:USA:X123", "keybox", mine), false);               // another tenant
   assert.equal(credentialIsTheirs("P:USA:X123", "bigglom", "nope"), false);
+});
+
+test("a challenge answers only its own tenant, scope and key, once, and expires", () => {
+  let clock = NOW;
+  const store = createChallengeStore(new Database(":memory:"), () => clock);
+  const req = { presentationId: "p-1", tenant: "bigglom", scope: SCOPE, voterPubKey: PUB };
+  store.put({ ...req, challenge: "c1" });
+  assert.equal(store.get(req), "c1");
+  assert.equal(store.get({ ...req, scope: "bigglom/voting/p2" }), null);
+  assert.equal(store.get({ ...req, voterPubKey: "4".repeat(64) }), null);
+  assert.equal(store.get({ ...req, tenant: "vaults-biz" }), null);
+  store.drop("p-1");
+  assert.equal(store.get(req), null);
+  store.put({ ...req, challenge: "c2" });
+  clock += CHALLENGE_TTL_MS + 1;
+  assert.equal(store.get(req), null);
 });

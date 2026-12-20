@@ -4,29 +4,29 @@
 // verifiable credentials (on-chain identity.provider "identus").
 //
 //   1. requestPresentation: the enclave asks the tenant's Cloud Agent for a
-//      connectionless proof request. Its challenge binds the device key and
-//      scope, so the presentation answers for exactly one enrollment.
+//      connectionless proof request with a random challenge. The enclave
+//      alone keeps what the challenge stands for (tenant, scope, device key;
+//      identusAdmission.cjs), so the agent's records can't be matched to a
+//      key on the ledger, or to a poll.
 //   2. The holder's wallet answers it (DIDComm, out of band).
 //   3. verifiedHolder: the agent must report PresentationVerified (holder and
 //      issuer signatures, trusted issuer). The enclave then checks for itself
-//      that the presentation carries this challenge, that the credential's
-//      issuer is the tenant's on-chain issuer_did, and that the credential is
-//      not revoked (its status list, fetched from the tenant's own agent),
-//      and returns the credential's holder_ref.
-//   4. The caller derives identity_hash = HMAC(enclave key, "identus:<tenant>:
-//      <holder_ref>" || scope) and signs the same per-person statement as for
-//      Didit. holder_ref is kept across re-issues (SDK credentialRecovery), so
-//      a person keeps one identity whatever device or credential they hold.
+//      that the presentation carries this challenge and names the tenant as
+//      audience, that its signer is the credential's subject, that the
+//      credential's issuer is the tenant's on-chain issuer_did, and that the
+//      credential is not revoked (its status list, fetched from the tenant's
+//      own agent), and returns the credential's holder_ref.
+//   4. The caller checks the holder_ref belongs to the person at the
+//      Didit-enrolled device (identusAdmission.cjs) and signs the same
+//      per-person statement as for Didit.
 
 const crypto = require("node:crypto");
 const zlib = require("node:zlib");
 
 const HEX32 = /^[0-9a-f]{64}$/;
 
-/** What the device key and scope commit to in the proof request. */
-function presentationChallenge(tenant, scope, voterPubKey) {
-  return crypto.createHash("sha256").update(`shyware-identus-presentation-v1\n${tenant}\n${scope}\n${voterPubKey}`, "utf8").digest("hex");
-}
+/** A proof request's challenge: random, so it says nothing about the request. */
+const newChallenge = () => crypto.randomBytes(32).toString("hex");
 
 function jwtPayload(jwt) {
   const parts = String(jwt || "").split(".");
@@ -80,21 +80,19 @@ function createIdentusProvider({ agentFor, issuerDidFor, fetchImpl = globalThis.
   }
 
   return {
-    presentationChallenge,
-
-    async requestPresentation({ tenant, scope, voterPubKey }) {
+    async requestPresentation({ tenant, challenge }) {
       const agent = agentOf(tenant);
       const issuerDid = await issuerDidFor(tenant);
       if (!issuerDid) throw Object.assign(new Error(`Tenant ${tenant} names no issuer_did`), { code: "tenant_unconfigured" });
       const rec = await call(agent, "POST", "/present-proof/presentations/invitation", {
         credentialFormat: "JWT", goalCode: "present-vp", goal: `Prove membership of ${tenant}`,
-        options: { challenge: presentationChallenge(tenant, scope, voterPubKey), domain: tenant },
+        options: { challenge, domain: tenant },
         proofs: [{ ...(agent.schemaId ? { schemaId: agent.schemaId } : {}), trustIssuers: [issuerDid] }],
       });
       return { presentationId: rec.presentationId, invitationUrl: rec.invitation?.invitationUrl || null };
     },
 
-    async verifiedHolder({ tenant, scope, voterPubKey, presentationId }) {
+    async verifiedHolder({ tenant, presentationId, challenge }) {
       const agent = agentOf(tenant);
       const issuerDid = await issuerDidFor(tenant);
       if (!issuerDid) throw Object.assign(new Error(`Tenant ${tenant} names no issuer_did`), { code: "tenant_unconfigured" });
@@ -104,7 +102,7 @@ function createIdentusProvider({ agentFor, issuerDidFor, fetchImpl = globalThis.
       }
       const vpJwt = [].concat(rec.data || [])[0];
       const vp = jwtPayload(vpJwt);
-      if (vp.nonce !== presentationChallenge(tenant, scope, voterPubKey)) throw Object.assign(new Error("presentation answers another request"), { code: "challenge_mismatch" });
+      if (typeof challenge !== "string" || vp.nonce !== challenge) throw Object.assign(new Error("presentation answers another request"), { code: "challenge_mismatch" });
       // The audience is required: the request names the tenant as its domain.
       if ([].concat(vp.aud ?? []).every((a) => a !== tenant)) throw Object.assign(new Error("presentation is not addressed to this tenant"), { code: "challenge_mismatch" });
       // Holder binding, checked here rather than trusted to the agent: the
@@ -134,4 +132,4 @@ function createIdentusProvider({ agentFor, issuerDidFor, fetchImpl = globalThis.
 /** The identity key a holder_ref stands for, as a document number does for Didit. */
 const identusDocumentKey = (tenant, holderRef) => `identus:${tenant}:${holderRef}`;
 
-module.exports = { createIdentusProvider, presentationChallenge, statusBitSet, identusDocumentKey, jwtPayload };
+module.exports = { createIdentusProvider, newChallenge, statusBitSet, identusDocumentKey, jwtPayload };
