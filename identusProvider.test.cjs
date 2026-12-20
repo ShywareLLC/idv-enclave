@@ -18,7 +18,7 @@ const statusList = (revokedIndexes) => {
   return zlib.gzipSync(bits).toString("base64url");
 };
 
-function fakeAgent({ status = "PresentationVerified", nonce, iss = ISSUER, holderRef = HOLDER_REF, revoked = [], statusUrl = `${AGENT}/credential-status/list-1`, aud = "bigglom" } = {}) {
+function fakeAgent({ status = "PresentationVerified", nonce, iss = ISSUER, holderRef = HOLDER_REF, revoked = [], statusUrl = `${AGENT}/credential-status/list-1`, aud = "bigglom", holder = "did:prism:holder", subject = "did:prism:holder" } = {}) {
   const calls = [];
   const fetchImpl = async (url, init) => {
     calls.push([init.method, url, init.headers.apikey, init.body && JSON.parse(init.body)]);
@@ -26,9 +26,9 @@ function fakeAgent({ status = "PresentationVerified", nonce, iss = ISSUER, holde
       return new Response(JSON.stringify({ presentationId: "p-1", status: "InvitationGenerated", invitation: { invitationUrl: "https://x/?_oob=abc" } }), { status: 201 });
     }
     if (url.includes("/present-proof/presentations/p-1")) {
-      const vc = jwt({ iss, sub: "did:prism:holder", vc: { credentialSubject: { member: "bigglom", holder_ref: holderRef },
+      const vc = jwt({ iss, sub: subject, vc: { credentialSubject: { member: "bigglom", holder_ref: holderRef },
         credentialStatus: { type: "StatusList2021Entry", statusPurpose: "Revocation", statusListIndex: "5", statusListCredential: statusUrl } } });
-      const vp = jwt({ iss: "did:prism:holder", aud, nonce: nonce ?? presentationChallenge("bigglom", SCOPE, DEVICE), vp: { verifiableCredential: [vc] } });
+      const vp = jwt({ iss: holder, aud, nonce: nonce ?? presentationChallenge("bigglom", SCOPE, DEVICE), vp: { verifiableCredential: [vc] } });
       return new Response(JSON.stringify({ presentationId: "p-1", status, data: [vp] }));
     }
     if (url.endsWith("/credential-status/list-1")) {
@@ -69,6 +69,9 @@ test("refusals: pending, failed, another request, another audience, foreign issu
   await assert.rejects(fakeAgent({ nonce: "00".repeat(32) }).provider.verifiedHolder(ask), { code: "challenge_mismatch" });
   await assert.rejects(fakeAgent().provider.verifiedHolder({ ...ask, voterPubKey: "ef".repeat(32) }), { code: "challenge_mismatch" });
   await assert.rejects(fakeAgent({ aud: "other-tenant" }).provider.verifiedHolder(ask), { code: "challenge_mismatch" });
+  await assert.rejects(fakeAgent({ aud: null }).provider.verifiedHolder(ask), { code: "challenge_mismatch" });
+  await assert.rejects(fakeAgent({ subject: "did:prism:someone-else" }).provider.verifiedHolder(ask), { code: "holder_mismatch" });
+  await assert.rejects(fakeAgent({ holder: null }).provider.verifiedHolder(ask), { code: "not_verified" });
   await assert.rejects(fakeAgent({ iss: "did:prism:someone-else" }).provider.verifiedHolder(ask), { code: "no_credential" });
   await assert.rejects(fakeAgent({ holderRef: "short" }).provider.verifiedHolder(ask), { code: "no_credential" });
   await assert.rejects(fakeAgent({ revoked: [5] }).provider.verifiedHolder(ask), { code: "revoked" });

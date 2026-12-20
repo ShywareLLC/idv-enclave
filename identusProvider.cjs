@@ -105,13 +105,21 @@ function createIdentusProvider({ agentFor, issuerDidFor, fetchImpl = globalThis.
       const vpJwt = [].concat(rec.data || [])[0];
       const vp = jwtPayload(vpJwt);
       if (vp.nonce !== presentationChallenge(tenant, scope, voterPubKey)) throw Object.assign(new Error("presentation answers another request"), { code: "challenge_mismatch" });
-      if (vp.aud !== undefined && [].concat(vp.aud).every((a) => a !== tenant)) throw Object.assign(new Error("presentation is for another audience"), { code: "challenge_mismatch" });
+      // The audience is required: the request names the tenant as its domain.
+      if ([].concat(vp.aud ?? []).every((a) => a !== tenant)) throw Object.assign(new Error("presentation is not addressed to this tenant"), { code: "challenge_mismatch" });
+      // Holder binding, checked here rather than trusted to the agent: the
+      // presentation's signer must be the credential's subject, so a holder
+      // can't present a credential issued to someone else's DID.
+      const holderDid = vp.iss;
+      if (typeof holderDid !== "string" || !holderDid.startsWith("did:")) throw Object.assign(new Error("presentation names no holder"), { code: "not_verified" });
       const creds = [].concat(vp.vp?.verifiableCredential || []);
       for (const c of creds) {
         const p = typeof c === "string" ? jwtPayload(c) : c;
         const vc = p.vc || p;
         const iss = p.iss || (typeof vc.issuer === "string" ? vc.issuer : vc.issuer?.id);
         if (iss !== issuerDid) continue;
+        const subject = p.sub || vc.credentialSubject?.id;
+        if (subject !== holderDid) throw Object.assign(new Error("credential was issued to another holder"), { code: "holder_mismatch" });
         const holderRef = vc.credentialSubject?.holder_ref;
         if (!HEX32.test(holderRef || "")) continue;
         if (p.exp && p.exp * 1000 < Date.now()) throw Object.assign(new Error("credential expired"), { code: "expired" });

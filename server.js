@@ -1038,7 +1038,7 @@ app.post("/identus/attest", async (req, res) => {
     holderRef = await identusProviderFor(req.body.ledger).verifiedHolder({ tenant: s.tenant, scope, voterPubKey: voter_pub_key, presentationId: presentation_id });
   } catch (e) {
     if (e.code === "not_verified" && e.pending) return res.status(202).json({ status: "pending" });
-    if (["not_verified", "challenge_mismatch", "no_credential", "revoked", "expired", "tenant_unconfigured"].includes(e.code)) {
+    if (["not_verified", "challenge_mismatch", "holder_mismatch", "no_credential", "revoked", "expired", "tenant_unconfigured"].includes(e.code)) {
       await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: e.code, httpStatus: 403 });
       return res.status(403).json({ error: e.message, code: e.code });
     }
