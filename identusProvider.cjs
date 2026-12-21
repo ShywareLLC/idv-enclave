@@ -34,6 +34,16 @@ function jwtPayload(jwt) {
   return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
 }
 
+// A presented credential is a bare JWT, a VC 2.0 enveloped credential
+// ({"type":"EnvelopedVerifiableCredential","id":"data:application/vc+jwt,<jwt>"},
+// what the Identus Swift SDK sends), or a plain JSON credential.
+const ENVELOPE = /^data:application\/vc\+jwt,/;
+function credentialPayload(c) {
+  if (typeof c === "string") return jwtPayload(c);
+  if (c && typeof c.id === "string" && ENVELOPE.test(c.id)) return jwtPayload(c.id.replace(ENVELOPE, ""));
+  return c && typeof c === "object" ? c : null;
+}
+
 /** StatusList2021 / BitstringStatusList: is bit `index` set? (MSB first) */
 function statusBitSet(encodedList, index) {
   const bits = zlib.gunzipSync(Buffer.from(encodedList, "base64url"));
@@ -112,7 +122,8 @@ function createIdentusProvider({ agentFor, issuerDidFor, fetchImpl = globalThis.
       if (typeof holderDid !== "string" || !holderDid.startsWith("did:")) throw Object.assign(new Error("presentation names no holder"), { code: "not_verified" });
       const creds = [].concat(vp.vp?.verifiableCredential || []);
       for (const c of creds) {
-        const p = typeof c === "string" ? jwtPayload(c) : c;
+        const p = credentialPayload(c);
+        if (!p) continue;
         const vc = p.vc || p;
         const iss = p.iss || (typeof vc.issuer === "string" ? vc.issuer : vc.issuer?.id);
         if (iss !== issuerDid) continue;

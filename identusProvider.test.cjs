@@ -19,7 +19,7 @@ const statusList = (revokedIndexes) => {
   return zlib.gzipSync(bits).toString("base64url");
 };
 
-function fakeAgent({ status = "PresentationVerified", nonce, iss = ISSUER, holderRef = HOLDER_REF, revoked = [], statusUrl = `${AGENT}/credential-status/list-1`, aud = "bigglom", holder = "did:prism:holder", subject = "did:prism:holder" } = {}) {
+function fakeAgent({ status = "PresentationVerified", nonce, iss = ISSUER, holderRef = HOLDER_REF, revoked = [], statusUrl = `${AGENT}/credential-status/list-1`, aud = "bigglom", holder = "did:prism:holder", subject = "did:prism:holder", enveloped = false } = {}) {
   const calls = [];
   const fetchImpl = async (url, init) => {
     calls.push([init.method, url, init.headers.apikey, init.body && JSON.parse(init.body)]);
@@ -29,7 +29,8 @@ function fakeAgent({ status = "PresentationVerified", nonce, iss = ISSUER, holde
     if (url.includes("/present-proof/presentations/p-1")) {
       const vc = jwt({ iss, sub: subject, vc: { credentialSubject: { member: "bigglom", holder_ref: holderRef },
         credentialStatus: { type: "StatusList2021Entry", statusPurpose: "Revocation", statusListIndex: "5", statusListCredential: statusUrl } } });
-      const vp = jwt({ iss: holder, aud, nonce: nonce ?? CHALLENGE, vp: { verifiableCredential: [vc] } });
+      const presented = enveloped ? { "@context": "https://www.w3.org/ns/credentials/v2", type: "EnvelopedVerifiableCredential", id: `data:application/vc+jwt,${vc}` } : vc;
+      const vp = jwt({ iss: holder, aud, nonce: nonce ?? CHALLENGE, vp: { verifiableCredential: [presented] } });
       return new Response(JSON.stringify({ presentationId: "p-1", status, data: [vp] }));
     }
     if (url.endsWith("/credential-status/list-1")) {
@@ -79,6 +80,13 @@ test("refusals: pending, failed, another request, another audience, foreign issu
   await assert.rejects(fakeAgent({ revoked: [5] }).provider.verifiedHolder(ask), { code: "revoked" });
   await assert.rejects(fakeAgent({ statusUrl: "https://evil.example/credential-status/list-1" }).provider.verifiedHolder(ask), /not the tenant's agent/);
   await assert.rejects(fakeAgent().provider.verifiedHolder({ ...ask, tenant: "vaults-biz" }), { code: "tenant_unconfigured" });
+});
+
+test("a VC 2.0 enveloped credential (the Identus Swift SDK's form) yields the holder_ref", async () => {
+  const { provider } = fakeAgent({ enveloped: true });
+  assert.equal(await provider.verifiedHolder(ask), HOLDER_REF);
+  const other = fakeAgent({ enveloped: true, subject: "did:prism:someone-else" });
+  await assert.rejects(other.provider.verifiedHolder(ask), /issued to another holder/);
 });
 
 test("status bits are read most-significant first", () => {
