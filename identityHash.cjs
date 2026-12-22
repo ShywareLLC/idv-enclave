@@ -13,12 +13,14 @@
 const crypto = require("node:crypto");
 
 let hmacKey = null;
+let walletKey = null;
 
 /// Called once at startup with the enclave's Ed25519 private key.
 function configureIdentityHash(privateKey) {
   const key = privateKey instanceof crypto.KeyObject ? privateKey : crypto.createPrivateKey(privateKey);
   const seed = key.export({ format: "der", type: "pkcs8" }).subarray(-32);
   hmacKey = Buffer.from(crypto.hkdfSync("sha256", seed, Buffer.alloc(0), Buffer.from("shyware-identity-hash-v2", "utf8"), 32));
+  walletKey = Buffer.from(crypto.hkdfSync("sha256", seed, Buffer.alloc(0), Buffer.from("shyware-wallet-identity-hash-v2", "utf8"), 32));
 }
 
 function identityHashOf(documentKey, pollId) {
@@ -26,4 +28,14 @@ function identityHashOf(documentKey, pollId) {
   return crypto.createHmac("sha256", hmacKey).update(`${documentKey}\n${pollId}`, "utf8").digest("hex");
 }
 
-module.exports = { configureIdentityHash, identityHashOf };
+// A wallet-enrolled participant's entry. v1 was sha256(lower(address) + ":" +
+// scope): wallet addresses are public (every on-chain transfer shows one), so
+// anyone could hash the addresses they know and find which of them took part
+// in a scope. v2 is HMAC-SHA256 under its own key derived like the one above:
+// still one entry per wallet per scope, but not recomputable from an address.
+function walletIdentityHashOf(address, scope) {
+  if (!walletKey) throw new Error("identity hash key not configured");
+  return crypto.createHmac("sha256", walletKey).update(`${String(address).toLowerCase()}\n${scope}`, "utf8").digest("hex");
+}
+
+module.exports = { configureIdentityHash, identityHashOf, walletIdentityHashOf };

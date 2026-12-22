@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { secp256k1 } = require('@noble/curves/secp256k1.js');
 const { keccak_256 } = require('@noble/hashes/sha3.js');
 const { walletEnrollmentMessage, recoverPersonalSign, enrollWallet, walletIdentityHash } = require('./walletEnrollment.cjs');
+const { configureIdentityHash } = require('./identityHash.cjs');
 
 // A wallet: secp256k1 key, Ethereum address, EIP-191 personal_sign.
 function wallet() {
@@ -29,6 +30,7 @@ test('an independent EIP-191 vector recovers its signer', () => {
 
 test('the enclave enrolls a device only for the wallet that signed', () => {
   const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
+  configureIdentityHash(privateKey);
   const w = wallet();
   const other = wallet();
   const device = crypto.randomBytes(32).toString('hex');
@@ -48,4 +50,22 @@ test('the enclave enrolls a device only for the wallet that signed', () => {
   assert.throws(() => enrollWallet({ ...request, scope: 'Bad/store/x' }, privateKey, now), /Invalid scope/);
   // Address case doesn't change the identity.
   assert.equal(enrollWallet({ ...request, wallet_address: w.address.toUpperCase().replace('0X', '0x') }, privateKey, now).identity_hash, out.identity_hash);
+});
+
+test('a wallet entry is keyed: not sha256 of the public address, stable per enclave key and scope', () => {
+  const { privateKey } = crypto.generateKeyPairSync('ed25519');
+  const address = '0x2c7536e3605d9c16a7a3d7b1898e529396a65c23';
+  const scope = 'keybox/store/vault';
+  configureIdentityHash(privateKey);
+  const keyed = walletIdentityHash(address, scope);
+  assert.match(keyed, /^[0-9a-f]{64}$/);
+  assert.notEqual(keyed, crypto.createHash('sha256').update(address + ':' + scope).digest('hex'));
+  assert.equal(walletIdentityHash(address.toUpperCase().replace('0X', '0x'), scope), keyed);
+  assert.notEqual(walletIdentityHash(address, 'keybox/store/other'), keyed);
+  // Separate from the Didit key: the same input under identityHashOf differs.
+  assert.notEqual(require('./identityHash.cjs').identityHashOf(address, scope), keyed);
+  configureIdentityHash(crypto.generateKeyPairSync('ed25519').privateKey);
+  assert.notEqual(walletIdentityHash(address, scope), keyed);
+  configureIdentityHash(privateKey);
+  assert.equal(walletIdentityHash(address, scope), keyed);
 });

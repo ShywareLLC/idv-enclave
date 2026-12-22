@@ -6,8 +6,9 @@
 // anyone typed: nothing proved ownership.
 //
 // The wallet signs, with EIP-191 personal_sign, the message from
-// walletEnrollmentMessage(scope, devicePubKey, issuedAt). identity_hash =
-// sha256(lowercase(address) + ":" + scope), core's wallet identity format.
+// walletEnrollmentMessage(scope, devicePubKey, issuedAt). identity_hash is
+// keyed (identityHash.cjs walletIdentityHashOf): an HMAC under a key only this
+// enclave derives, so a public address can't be hashed to find its entry.
 const crypto = require('node:crypto');
 const { secp256k1 } = require('@noble/curves/secp256k1.js');
 const { keccak_256 } = require('@noble/hashes/sha3.js');
@@ -37,7 +38,7 @@ function recoverPersonalSign(message, signatureHex) {
 }
 
 function walletIdentityHash(address, scope) {
-  return crypto.createHash('sha256').update(address.toLowerCase() + ':' + scope).digest('hex');
+  return require('./identityHash.cjs').walletIdentityHashOf(address, scope);
 }
 
 // Checks the request and returns {identity_hash, idv_attestation_sig (base64)}.
