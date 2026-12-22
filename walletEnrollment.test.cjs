@@ -1,19 +1,19 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const crypto = require('node:crypto');
-const { secp256k1 } = require('@noble/curves/secp256k1');
-const { keccak_256 } = require('@noble/hashes/sha3');
+const { secp256k1 } = require('@noble/curves/secp256k1.js');
+const { keccak_256 } = require('@noble/hashes/sha3.js');
 const { walletEnrollmentMessage, recoverPersonalSign, enrollWallet, walletIdentityHash } = require('./walletEnrollment.cjs');
 
 // A wallet: secp256k1 key, Ethereum address, EIP-191 personal_sign.
 function wallet() {
-  const priv = secp256k1.utils.randomPrivateKey();
+  const priv = secp256k1.utils.randomSecretKey();
   const address = '0x' + Buffer.from(keccak_256(secp256k1.getPublicKey(priv, false).subarray(1))).subarray(12).toString('hex');
   const sign = message => {
     const body = Buffer.from(message, 'utf8');
     const digest = keccak_256(Buffer.concat([Buffer.from(`\x19Ethereum Signed Message:\n${body.length}`), body]));
-    const sig = secp256k1.sign(digest, priv);
-    return '0x' + Buffer.concat([Buffer.from(sig.toCompactRawBytes()), Buffer.from([27 + sig.recovery])]).toString('hex');
+    const sig = secp256k1.sign(digest, priv, { prehash: false, format: 'recovered' }); // recovery byte, then r||s
+    return '0x' + Buffer.concat([Buffer.from(sig.subarray(1)), Buffer.from([27 + sig[0]])]).toString('hex');
   };
   return { address, sign };
 }

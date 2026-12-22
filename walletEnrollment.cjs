@@ -9,8 +9,8 @@
 // walletEnrollmentMessage(scope, devicePubKey, issuedAt). identity_hash =
 // sha256(lowercase(address) + ":" + scope), core's wallet identity format.
 const crypto = require('node:crypto');
-const { secp256k1 } = require('@noble/curves/secp256k1');
-const { keccak_256 } = require('@noble/hashes/sha3');
+const { secp256k1 } = require('@noble/curves/secp256k1.js');
+const { keccak_256 } = require('@noble/hashes/sha3.js');
 
 const MAX_AGE_SECONDS = 600;
 const hex32 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
@@ -28,8 +28,11 @@ function recoverPersonalSign(message, signatureHex) {
   if (v !== 0 && v !== 1) throw new Error('Invalid wallet signature');
   const body = Buffer.from(message, 'utf8');
   const digest = keccak_256(Buffer.concat([Buffer.from(`\x19Ethereum Signed Message:\n${body.length}`, 'utf8'), body]));
-  const point = secp256k1.Signature.fromCompact(sig.subarray(0, 64)).addRecoveryBit(v).recoverPublicKey(digest);
-  const uncompressed = point.toRawBytes(false).subarray(1);
+  // noble/curves 2: the 'recovered' format is the recovery byte followed by
+  // r||s; the digest is already keccak-256, so no prehash.
+  const recovered = Buffer.concat([Buffer.from([v]), sig.subarray(0, 64)]);
+  const pub = secp256k1.recoverPublicKey(recovered, digest, { prehash: false });
+  const uncompressed = secp256k1.Point.fromBytes(pub).toBytes(false).subarray(1);
   return '0x' + Buffer.from(keccak_256(uncompressed)).subarray(12).toString('hex');
 }
 
