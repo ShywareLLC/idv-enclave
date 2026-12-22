@@ -940,6 +940,7 @@ async function ledgerBeacons(rpc) {
 async function admitTwoList(req, res) {
   const { ledger, tenant, core, scoping_id, submissions } = req.body || {};
   const rpc = TWO_LIST_LEDGERS[ledger];
+  if (core === "voting") return admitTenantVoting(req, res);
   const { DOMAINS, buildTwoListRelease, signTwoListRelease, admissionFailureCode } = require("./twoListPublication.cjs");
   if (!rpc || !TENANT_ID.test(String(tenant)) || !DOMAINS[core] || typeof scoping_id !== "string" || !scoping_id || !Array.isArray(submissions)) return res.status(400).json({ error: "Invalid admission request" });
   try {
@@ -955,6 +956,43 @@ async function admitTwoList(req, res) {
     }
     return res.status(error.notFound ? 404 : 503).json({ error: "Publication admission unavailable" });
   }
+}
+
+// A shared ledger's tenant polls: Thumbprint's own separated release, built on
+// the poll's inspection records read from the ledger itself, with enrollments
+// signed for the full "tenant/voting/<poll>" scope. A recovery update needs the
+// tenant's reconciling authority (its manifest's
+// deployment.reconcile_authority.public_key_hex) to co-sign, as Thumbprint's does.
+async function admitTenantVoting(req, res) {
+  const { ledger, tenant, scoping_id, submissions } = req.body || {};
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  const { buildSeparatedRelease, signSeparatedRelease, admissionFailureCode } = require("./separatedPublication.cjs");
+  if (!rpc || !TENANT_ID.test(String(tenant)) || typeof scoping_id !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(scoping_id) || !Array.isArray(submissions)) return res.status(400).json({ error: "Invalid admission request" });
+  try {
+    const [snapshot, beacons, manifest] = await Promise.all([ledgerQuery(rpc, `/${tenant}/voting/inspection/${scoping_id}`), ledgerBeacons(rpc), tenantManifest(ledger, tenant)]);
+    const poll = JSON.parse(snapshot.records).poll;
+    if (poll?.poll_id !== scoping_id) return res.status(403).json({ error: "Poll scope mismatch" });
+    const raKey = tenantReconcileKey(manifest);
+    const release = buildSeparatedRelease(snapshot, submissions, crypto.createPublicKey(PUBLIC_KEY_PEM), beacons, Math.floor(Date.now() / 1000), raKey, [], { enrollmentScope: `${tenant}/voting/${scoping_id}` });
+    return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ));
+  } catch (error) {
+    if (Number.isInteger(error.submissionIndex)) {
+      const code = admissionFailureCode(error);
+      console.warn("Tenant voting admission rejected: " + code);
+      return res.status(403).json({ error: "Publication admission rejected", reason: code, submission_index: error.submissionIndex });
+    }
+    return res.status(error.notFound ? 404 : 503).json({ error: "Publication admission unavailable" });
+  }
+}
+
+// The tenant RA's co-signing key. It must not be one of the tenant's authority
+// keys (Claim 56: the RA holds no canonical write authority), so a manifest
+// that names the same key for both gets no recovery at all.
+function tenantReconcileKey(manifest) {
+  const hex = String(manifest?.deployment?.reconcile_authority?.public_key_hex || "").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(hex)) return null;
+  if ((manifest?.governance?.authority_keys || []).some((k) => String(k).toLowerCase() === hex)) return null;
+  return crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(hex, "hex")]), format: "der", type: "spki" });
 }
 
 // POST /enroll/wallet {ledger, scope, device_pub_key, wallet_address, wallet_sig, issued_at}:
@@ -1000,9 +1038,9 @@ function identusProviderFor(ledger) {
   });
 }
 
-// The scope as the chain checks it: a voting poll by its id (the voting core
-// verifies sha256(key || poll_id || identity_hash)); store entries by the full
-// "tenant/store/id". A poll must exist in that tenant on the ledger.
+// The scope as the gate checks it: the full "tenant/<core>/<id>", so an
+// attestation for one tenant's poll or entry can't be replayed in another's.
+// A poll must exist in that tenant on the ledger.
 async function identusScope(body) {
   const { ledger, scope, voter_pub_key } = body || {};
   if (typeof scope !== "string" || scope.length > 160 || typeof voter_pub_key !== "string" || !/^[0-9a-f]{64}$/.test(voter_pub_key)) return { error: "Invalid request", status: 400 };
@@ -1011,12 +1049,15 @@ async function identusScope(body) {
   let manifest;
   try { manifest = await tenantManifest(ledger, tenant); } catch { return { error: "Ledger unavailable", status: 503 }; }
   if (!scopeAllowed(manifest?.identity?.provider, core, id, "identus")) return { error: "This tenant's identity provider does not use this scope", code: "scope_refused", status: 403 };
+  let poll = null;
   if (core === "voting") {
-    try { await ledgerQuery(TWO_LIST_LEDGERS[ledger], `/${tenant}/voting/poll/${id}`); } catch (e) {
+    try { poll = await ledgerQuery(TWO_LIST_LEDGERS[ledger], `/${tenant}/voting/poll/${id}`); } catch (e) {
       return e.notFound ? { error: "No such poll in this tenant", code: "scope_refused", status: 403 } : { error: "Ledger unavailable", status: 503 };
     }
   }
-  return { tenant, core, id, signedScope: core === "voting" ? id : scope };
+  // The full scope, for every core: the gate verifies a tenant poll's
+  // enrollments over "tenant/voting/<poll>" (admitTenantVoting).
+  return { tenant, core, id, signedScope: scope, poll, manifest };
 }
 
 app.post("/identus/presentation-request", async (req, res) => {
@@ -1071,12 +1112,67 @@ app.post("/identus/attest", async (req, res) => {
     await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: "credential_not_yours", httpStatus: 403 });
     return res.status(403).json({ error: "This credential was issued to someone else", code: "credential_not_yours" });
   }
+  // A tenant with its own authority keys gates its polls by grant: the
+  // authority (deciding as the tenant's roles allow) signed that this person
+  // may take part in this poll, and with what weight.
+  const { grantFor } = require("./tenantGrants.cjs");
+  let grant = null;
+  if (s.core === "voting" && (s.manifest?.governance?.authority_keys || []).length) {
+    try {
+      grant = grantFor(req.body.grant, { tenant: s.tenant, scope, authorityKeys: s.manifest.governance.authority_keys, weighted: s.poll?.weighted === true });
+    } catch (e) {
+      await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: "grant_refused", httpStatus: 403 });
+      return res.status(403).json({ error: e.message, code: "grant_refused" });
+    }
+    if (!credentialIsTheirs(documentKey, s.tenant, grant.holder_ref)) {
+      await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: "grant_not_yours", httpStatus: 403 });
+      return res.status(403).json({ error: "This grant was issued to someone else", code: "grant_not_yours" });
+    }
+  }
   const identityHash = identityHashOf(documentKey, scope);
-  const digest = crypto.createHash("sha256").update(Buffer.from(`${voter_pub_key}${s.signedScope}${identityHash}`, "utf8")).digest();
+  const weight = s.poll?.weighted === true ? grant.weight : undefined;
+  const digest = require("./separatedPublication.cjs").enrollmentMessage(voter_pub_key, s.signedScope, identityHash, weight);
   const signature = crypto.sign(null, digest, PRIVATE_KEY_OBJ);
   // As for /attest: the record says a key was signed for this tenant's scope, not whose.
   await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: "signed", httpStatus: 200 });
-  return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, signed_scope: s.signedScope });
+  return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, signed_scope: s.signedScope, ...(weight === undefined ? {} : { weight }) });
+});
+
+// POST /recovery/tenant/authorize -- a tenant poll's recovery update, after an
+// erase lost the key that owns a ballot. The identity half, as for Thumbprint
+// (voteRecovery.cjs): the device proves its Didit enrollment for this tenant
+// with its new key, and the enclave checks that the person's identity_hash for
+// this poll is a participant and that old_submission_id is a live ballot. It
+// can't tell whose ballot that is: the tenant's reconciling authority (its
+// manifest's deployment.reconcile_authority.public_key_hex, kept apart from
+// the tenant authority that opens polls) holds that linkage and adds the reconciliation half only
+// if old_submission_id is this identity_hash's. Valid 180 s, bound to the old
+// id, the new nonce and the new choices.
+app.post("/recovery/tenant/authorize", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const { ledger, scope, data } = req.body || {};
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  const [tenant, core, pollId, extra] = typeof scope === "string" ? scope.split("/") : [];
+  if (!rpc || core !== "voting" || extra !== undefined || !TENANT_ID.test(tenant || "") || !data || data.scoping_id !== pollId || data.voter_pub_key !== req.body.voter_pub_key ||
+    !/^[0-9a-f]{64}$/.test(String(data.identity_hash)) || !/^[0-9a-f]{64}$/.test(String(data.old_submission_id)) || !/^[0-9a-f]{64}$/.test(String(data.new_submission_nonce)) || !Array.isArray(data.new_choices)) {
+    return res.status(400).json({ error: "Invalid recovery request" });
+  }
+  const { tenantDevice } = require("./identusAdmission.cjs");
+  const documentKey = tenantDevice(db, tenant, req.body);
+  if (!documentKey) return res.status(403).json({ error: "This device isn't enrolled with Didit for this tenant, or the request is stale", code: "device_not_enrolled" });
+  const { identityHashOf } = require("./identityHash.cjs");
+  if (identityHashOf(documentKey, scope) !== data.identity_hash) return res.status(403).json({ error: "Recovery identity mismatch", code: "identity_mismatch" });
+  try {
+    const [snapshot, manifest] = await Promise.all([ledgerQuery(rpc, `/${tenant}/voting/inspection/${pollId}`), tenantManifest(ledger, tenant)]);
+    const records = JSON.parse(snapshot.records);
+    if (!tenantReconcileKey(manifest)) return res.status(409).json({ error: "This tenant has no reconciling authority, so it has no recovery", code: "no_reconciling_authority" });
+    if (!records.voters.some((v) => v.identity_hash === data.identity_hash)) return res.status(404).json({ error: "No active ballot exists for this participant", code: "no_ballot" });
+    if (!records.votes.some((v) => v.ballot_id === data.old_submission_id)) return res.status(409).json({ error: "Recovery target changed; retry", code: "target_changed" });
+    const { createRecoveryApproval } = require("./recoveryAuthorizations.cjs");
+    return res.json(createRecoveryApproval(data, data.old_submission_id, "", PRIVATE_KEY_OBJ));
+  } catch (e) {
+    return res.status(e.notFound ? 404 : 503).json({ error: "Recovery lookup unavailable" });
+  }
 });
 
 app.post("/enroll/wallet", async (req, res) => {

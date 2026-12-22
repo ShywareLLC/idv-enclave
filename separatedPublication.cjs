@@ -14,6 +14,10 @@ const hex32 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const key = value => crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(value, 'hex')]), format: 'der', type: 'spki' });
 const fail = message => { throw new Error(message); };
+// /attest answers base64, /identus/attest hex; a 128-hex string is never a
+// valid base64 Ed25519 signature (it decodes to 96 bytes), so both are safe.
+const signatureBytes = value => Buffer.from(String(value || ''), /^[0-9a-f]{128}$/.test(String(value || '')) ? 'hex' : 'base64');
+const sameWeight = (existing, weighted, data) => !weighted || existing.weight === data.weight;
 
 function admissionFailureCode(error) {
   const codes = {
@@ -23,6 +27,7 @@ function admissionFailureCode(error) {
     'Invalid voter device signature': 'invalid_device_signature',
     'Invalid enrollment authority signature': 'invalid_enrollment_signature',
     'Invalid choices': 'invalid_choices',
+    'Invalid ballot weight': 'invalid_weight',
     'Empty cast': 'empty_cast',
     'Duplicate cast': 'duplicate_cast',
     'Repeated verification session within a batch': 'duplicate_session',
@@ -34,9 +39,22 @@ function admissionFailureCode(error) {
   return Object.hasOwn(codes, error?.message) ? codes[error.message] : 'admission_rejected';
 }
 
-function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacons, now = Math.floor(Date.now() / 1000), reconciliationKey = null, recoveredDevices = []) {
+// enrollmentMessage: what the enrollment authority signed for a device key.
+// Thumbprint's polls sign the bare poll id; a shared ledger's tenant polls sign
+// the full "tenant/voting/<poll>" scope, so an enrollment for one tenant's poll
+// is worthless in another's that reuses the id. A weighted poll's enrollment
+// also binds the ballot's weight.
+function enrollmentMessage(voterPubKey, scope, identityHash, weight) {
+  return crypto.createHash('sha256').update(voterPubKey + scope + identityHash + (weight === undefined ? '' : ':weight:' + weight)).digest();
+}
+
+// options.enrollmentScope: the scope enrollments were signed for (default the
+// poll id, as Thumbprint's relay has always used).
+function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacons, now = Math.floor(Date.now() / 1000), reconciliationKey = null, recoveredDevices = [], options = {}) {
   const records = JSON.parse(snapshot.records);
   const poll = records.poll;
+  const enrollmentScope = options.enrollmentScope || poll?.poll_id;
+  const weighted = poll?.weighted === true;
   if (records.contract !== 'shyvoting-inspection-v1' || !poll?.poll_id || poll.status === 'closed' || now < poll.start_time || now >= poll.end_time) fail('Poll is not open');
   const expectedRoot = hash(Buffer.from('shyvoting-state-v2:poll:' + poll.poll_id + '\0' + snapshot.records));
   if (expectedRoot !== snapshot.records_root) fail('Snapshot commitment mismatch');
@@ -57,8 +75,10 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
     if (!['', undefined, 'nonce_only'].includes(data.submission_identifier_derivation)) fail('Unsupported submission identifier derivation');
     const deviceMessage = deviceSigMessage(envelope.type, nonce, poll.poll_id, choices);
     if (!crypto.verify(null, Buffer.from(deviceMessage), key(data.voter_pub_key), Buffer.from(data.voter_sig || '', 'base64'))) fail('Invalid voter device signature');
-    const enrollmentMessage = crypto.createHash('sha256').update(data.voter_pub_key + poll.poll_id + data.identity_hash).digest();
-    if (!crypto.verify(null, enrollmentMessage, authorityPublicKey, Buffer.from(data.idv_attestation_sig || '', 'base64'))) fail('Invalid enrollment authority signature');
+    if (weighted && !(Number.isSafeInteger(data.weight) && data.weight >= 1)) fail('Invalid ballot weight');
+    if (!weighted && data.weight !== undefined) fail('Invalid ballot weight');
+    const enrollment = enrollmentMessage(data.voter_pub_key, enrollmentScope, data.identity_hash, weighted ? data.weight : undefined);
+    if (!crypto.verify(null, enrollment, authorityPublicKey, signatureBytes(data.idv_attestation_sig))) fail('Invalid enrollment authority signature');
     if (!Array.isArray(choices) || new Set(choices).size !== choices.length || choices.some(choice => !poll.options.includes(choice)) || (choices.length && poll.voting_method === 'plurality' && choices.length !== 1)) fail('Invalid choices');
     const ballotID = hash(Buffer.concat([Buffer.from(data.beacon_block_hash, 'hex'), Buffer.from(nonce, 'hex')]));
     let owner = hash('partition-migration-auth:' + data.voter_pub_key + ':' + poll.poll_id);
@@ -77,7 +97,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
     if (envelope.type === 2) {
       if (!choices.length) fail('Empty cast');
       const existing = ballots.get(ballotID);
-      if (existing && participants.has(data.identity_hash) && existing.voter_pub_key_hash === owner && JSON.stringify(existing.choices) === JSON.stringify(choices)) continue;
+      if (existing && participants.has(data.identity_hash) && existing.voter_pub_key_hash === owner && JSON.stringify(existing.choices) === JSON.stringify(choices) && sameWeight(existing, weighted, data)) continue;
       if (participants.has(data.identity_hash) || existing) fail('Duplicate cast');
       if (data.didit_session_id) {
         if (usedSessions.has(data.didit_session_id)) fail('Repeated verification session within a batch');
@@ -86,7 +106,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
       newEnrollments++;
     } else {
       const existing = ballots.get(ballotID);
-      if (choices.length && existing && participants.has(data.identity_hash) && existing.voter_pub_key_hash === owner && JSON.stringify(existing.choices) === JSON.stringify(choices)) continue;
+      if (choices.length && existing && participants.has(data.identity_hash) && existing.voter_pub_key_hash === owner && JSON.stringify(existing.choices) === JSON.stringify(choices) && sameWeight(existing, weighted, data)) continue;
       const old = ballots.get(data.old_submission_id);
       if (!choices.length && !old && !participants.has(data.identity_hash)) continue;
       if (!old || old.voter_pub_key_hash !== owner || !participants.has(data.identity_hash)) fail('Update does not own an active ballot');
@@ -94,7 +114,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
       ballots.delete(data.old_submission_id);
       if (!choices.length) { participants.delete(data.identity_hash); continue; }
     }
-    ballots.set(ballotID, { ballot_id: ballotID, choices: [...choices], voter_pub_key_hash: owner });
+    ballots.set(ballotID, weighted ? { ballot_id: ballotID, choices: [...choices], weight: data.weight, voter_pub_key_hash: owner } : { ballot_id: ballotID, choices: [...choices], voter_pub_key_hash: owner });
     participants.set(data.identity_hash, { identity_hash: data.identity_hash });
     } catch (error) { error.submissionIndex = submissionIndex; throw error; }
   }
@@ -111,4 +131,4 @@ function signSeparatedRelease(release, privateKey) {
   return { type: 12, data: release, signature: crypto.sign(null, message, privateKey).toString('base64') };
 }
 
-module.exports = { encodeChoices, deviceSigMessage, buildSeparatedRelease, signSeparatedRelease, admissionFailureCode };
+module.exports = { encodeChoices, deviceSigMessage, enrollmentMessage, buildSeparatedRelease, signSeparatedRelease, admissionFailureCode };
