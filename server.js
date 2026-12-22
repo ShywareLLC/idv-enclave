@@ -999,7 +999,10 @@ function tenantReconcileKey(manifest) {
 // the wallet's own signature proves ownership; only for tenants whose
 // on-chain manifest names the wallet provider. Self-authenticating like /attest.
 // Browsers enroll directly (the consumer's server never sees the wallet
-// address); CORS for it is in browserCors.cjs.
+// address); CORS for it is in browserCors.cjs. Same flow as Identus tenants:
+// "<tenant>/recovery/holder" gives the holder_ref a tenant's grant names; a
+// poll must exist on the ledger, a tenant with authority keys gates it by
+// {grant}, and a weighted poll binds the grant's weight (a DAO's stake).
 // -- Identus holders (identusProvider.cjs) -----------------------------------
 // A tenant whose on-chain provider is "identus" admits a device key only when
 // both hold: the device is Didit-enrolled for this tenant (the same proof as
@@ -1177,14 +1180,41 @@ app.post("/recovery/tenant/authorize", async (req, res) => {
 
 app.post("/enroll/wallet", async (req, res) => {
   const { ledger, scope } = req.body || {};
-  const tenant = typeof scope === "string" ? scope.split("/")[0] : "";
-  if (!TWO_LIST_LEDGERS[ledger] || !TENANT_ID.test(tenant)) return res.status(400).json({ error: "Invalid enrollment request" });
-  let provider;
-  try { provider = await tenantProvider(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
-  if (provider === null) return res.status(404).json({ error: "Unknown tenant" });
-  if (provider !== "wallet") return res.status(403).json({ error: "This tenant does not use wallet identity" });
+  const [tenant, core, id, extra] = typeof scope === "string" ? scope.split("/") : [];
+  if (!TWO_LIST_LEDGERS[ledger] || !TENANT_ID.test(tenant || "") || extra !== undefined) return res.status(400).json({ error: "Invalid enrollment request" });
+  let manifest;
+  try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
+  if (manifest === null) return res.status(404).json({ error: "Unknown tenant" });
+  if (manifest?.identity?.provider !== "wallet") return res.status(403).json({ error: "This tenant does not use wallet identity" });
+  if (!scopeAllowed("wallet", core, id, "wallet")) return res.status(403).json({ error: "This tenant's identity provider does not use this scope", code: "scope_refused" });
+  const wallet = require("./walletEnrollment.cjs");
+  // A poll, as for Identus tenants (identusScope): it must exist in this
+  // tenant; a tenant with authority keys gates it by grant, and a weighted
+  // poll binds the grant's weight into the enrollment.
+  let weight;
+  if (core === "voting") {
+    let poll;
+    try { poll = await ledgerQuery(TWO_LIST_LEDGERS[ledger], `/${tenant}/voting/poll/${id}`); } catch (e) {
+      return e.notFound ? res.status(403).json({ error: "No such poll in this tenant", code: "scope_refused" }) : res.status(503).json({ error: "Ledger unavailable" });
+    }
+    const authorityKeys = manifest?.governance?.authority_keys || [];
+    if (authorityKeys.length || poll?.weighted === true) {
+      const { grantFor } = require("./tenantGrants.cjs");
+      let grant;
+      try {
+        grant = grantFor(req.body.grant, { tenant, scope, authorityKeys, weighted: poll?.weighted === true });
+      } catch (e) {
+        return res.status(403).json({ error: e.message, code: "grant_refused" });
+      }
+      // The grant names this wallet's holder_ref, or it isn't theirs. The
+      // wallet's signature over this enrollment is checked in enrollWallet.
+      const given = Buffer.from(String(grant.holder_ref)), expected = Buffer.from(wallet.walletHolderRef(String(req.body.wallet_address || ""), tenant));
+      if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) return res.status(403).json({ error: "This grant was issued to someone else", code: "grant_not_yours" });
+      if (poll?.weighted === true) weight = grant.weight;
+    }
+  }
   try {
-    return res.json(require("./walletEnrollment.cjs").enrollWallet(req.body, PRIVATE_KEY_OBJ));
+    return res.json(wallet.enrollWallet(req.body, PRIVATE_KEY_OBJ, undefined, { weight }));
   } catch (error) {
     return res.status(403).json({ error: error.message });
   }

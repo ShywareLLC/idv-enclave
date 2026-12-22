@@ -69,3 +69,29 @@ test('a wallet entry is keyed: not sha256 of the public address, stable per encl
   configureIdentityHash(privateKey);
   assert.equal(walletIdentityHash(address, scope), keyed);
 });
+
+test('a weighted poll binds the grant weight exactly as the gate verifies it; the holder scope enrolls', () => {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
+  configureIdentityHash(privateKey);
+  const { enrollmentMessage } = require('./separatedPublication.cjs');
+  const { walletHolderRef } = require('./walletEnrollment.cjs');
+  const w = wallet();
+  const device = crypto.randomBytes(32).toString('hex');
+  const now = 1_800_000_000;
+  const req = scope => ({ scope, device_pub_key: device, wallet_address: w.address, issued_at: now, wallet_sig: w.sign(walletEnrollmentMessage(scope, device, now)) });
+
+  const scope = 'dao/voting/prop-7';
+  const weighted = enrollWallet(req(scope), privateKey, now, { weight: 40 });
+  assert.equal(weighted.weight, 40);
+  assert.ok(crypto.verify(null, enrollmentMessage(device, scope, weighted.identity_hash, 40), publicKey, Buffer.from(weighted.idv_attestation_sig, 'base64')));
+  assert.ok(!crypto.verify(null, enrollmentMessage(device, scope, weighted.identity_hash, 41), publicKey, Buffer.from(weighted.idv_attestation_sig, 'base64')));
+
+  const plain = enrollWallet(req(scope), privateKey, now);
+  assert.equal(plain.weight, undefined);
+  assert.ok(crypto.verify(null, crypto.createHash('sha256').update(device + scope + plain.identity_hash).digest(), publicKey, Buffer.from(plain.idv_attestation_sig, 'base64')));
+
+  const holder = enrollWallet(req('dao/recovery/holder'), privateKey, now);
+  assert.equal(holder.identity_hash, walletHolderRef(w.address, 'dao'));
+  assert.notEqual(holder.identity_hash, weighted.identity_hash);
+  assert.throws(() => enrollWallet(req('dao/recovery/other'), privateKey, now), /Invalid scope/);
+});

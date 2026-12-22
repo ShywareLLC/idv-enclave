@@ -9,6 +9,9 @@
 //                      is how a holder gets a credential re-issued
 //   via "identus" (POST /identus/attest: a verified credential presentation)
 //     identus tenants  voting polls and store entries
+//   via "wallet"  (POST /enroll/wallet: the wallet signed the enrollment)
+//     wallet tenants   voting polls, store/chat/wire entries, and
+//                      "<tenant>/recovery/holder" (the holder_ref a grant names)
 //
 // No path attests another provider's working scopes, so a person enrolled one
 // way cannot hold a second entry in a scope through the other.
@@ -20,6 +23,9 @@ const POLICY = {
   },
   identus: {
     identus: (core) => core === "voting" || core === "store",
+  },
+  wallet: {
+    wallet: (core, id) => ["voting", "store", "chat", "wire"].includes(core) || RECOVERY(core, id),
   },
 };
 const CORES = ["store", "recovery", "voting"];

@@ -41,17 +41,27 @@ function walletIdentityHash(address, scope) {
   return require('./identityHash.cjs').walletIdentityHashOf(address, scope);
 }
 
+// The holder_ref a tenant's grant names for this wallet: its keyed identity
+// for "<tenant>/recovery/holder", as an Identus credential's holder_ref is the
+// holder's Didit identity for that scope (identusAdmission.cjs).
+function walletHolderRef(address, tenant) {
+  return walletIdentityHash(address, `${tenant}/recovery/holder`);
+}
+
 // Checks the request and returns {identity_hash, idv_attestation_sig (base64)}.
-function enrollWallet({ scope, device_pub_key, wallet_address, wallet_sig, issued_at }, privateKey, now = Math.floor(Date.now() / 1000)) {
-  if (typeof scope !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,62}\/(store|chat|wire|voting)\/[A-Za-z0-9._:-]{1,128}$/.test(scope)) throw new Error('Invalid scope');
+// The signed message is the gate's enrollment message (separatedPublication.cjs
+// enrollmentMessage): sha256(device_pub || scope || identity_hash), plus
+// ":weight:<w>" when `weight` is given (a weighted poll, the weight a grant fixed).
+function enrollWallet({ scope, device_pub_key, wallet_address, wallet_sig, issued_at }, privateKey, now = Math.floor(Date.now() / 1000), { weight } = {}) {
+  if (typeof scope !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,62}\/((store|chat|wire|voting)\/[A-Za-z0-9._:-]{1,128}|recovery\/holder)$/.test(scope)) throw new Error('Invalid scope');
   if (!hex32(device_pub_key)) throw new Error('Invalid device key');
   if (typeof wallet_address !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(wallet_address)) throw new Error('Invalid wallet address');
   if (!Number.isInteger(issued_at) || issued_at > now + 60 || now - issued_at > MAX_AGE_SECONDS) throw new Error('Stale enrollment request');
   const signer = recoverPersonalSign(walletEnrollmentMessage(scope, device_pub_key, issued_at), wallet_sig);
   if (signer !== wallet_address.toLowerCase()) throw new Error('The wallet did not sign this enrollment');
   const identityHash = walletIdentityHash(wallet_address, scope);
-  const message = crypto.createHash('sha256').update(device_pub_key + scope + identityHash).digest();
-  return { identity_hash: identityHash, idv_attestation_sig: crypto.sign(null, message, privateKey).toString('base64') };
+  const message = require('./separatedPublication.cjs').enrollmentMessage(device_pub_key, scope, identityHash, weight);
+  return { identity_hash: identityHash, idv_attestation_sig: crypto.sign(null, message, privateKey).toString('base64'), ...(weight === undefined ? {} : { weight }) };
 }
 
-module.exports = { walletEnrollmentMessage, recoverPersonalSign, walletIdentityHash, enrollWallet, MAX_AGE_SECONDS };
+module.exports = { walletEnrollmentMessage, recoverPersonalSign, walletIdentityHash, walletHolderRef, enrollWallet, MAX_AGE_SECONDS };

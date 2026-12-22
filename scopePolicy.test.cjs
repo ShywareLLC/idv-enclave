@@ -28,3 +28,12 @@ test("via Identus: only Identus tenants, for voting and store, never recovery", 
   assert.ok(!scopeAllowed("identus", "voting", "p1", "wallet"));
   assert.ok(!scopeAllowed("identus", "voting", "p1", "constructor"));
 });
+
+test("via wallet: only wallet tenants, for their working scopes and the holder scope", () => {
+  for (const [core, id] of [["voting", "p1"], ["store", "b1"], ["chat", "c1"], ["wire", "w1"], ["recovery", "holder"]]) assert.ok(scopeAllowed("wallet", core, id, "wallet"), core);
+  assert.ok(!scopeAllowed("wallet", "recovery", "other", "wallet"));
+  assert.ok(!scopeAllowed("didit", "voting", "p1", "wallet"), "a wallet never attests a Didit tenant's scope");
+  assert.ok(!scopeAllowed("identus", "voting", "p1", "wallet"));
+  assert.ok(!scopeAllowed("wallet", "voting", "p1", "didit"));
+  assert.ok(!scopeAllowed("wallet", "voting", "p1", "identus"));
+});
