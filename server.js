@@ -1274,10 +1274,11 @@ async function start() {
   console.log(`Didit API keys loaded from the secret store (never logged): default + ${diditKeys.tenants().length} consumer(s): ${diditKeys.tenants().join(", ") || "none"}`);
 
   const ohttp = require("./ohttp.cjs");
-  const ohttpKey = await ohttp.deriveGatewayKey(PRIVATE_KEY_OBJ);
-  ohttp.installOhttpGateway(app, { key: ohttpKey, innerPort: OHTTP_INNER_PORT, express });
+  const ohttpKeys = await ohttp.deriveGatewayKeys(PRIVATE_KEY_OBJ);
+  ohttp.installOhttpGateway(app, { keys: ohttpKeys, innerPort: OHTTP_INNER_PORT, express });
   require("http").createServer(app).listen(OHTTP_INNER_PORT, "127.0.0.1");
-  console.log(`Oblivious HTTP key config ${ohttpKey.config.toString("hex")} (inner listener 127.0.0.1:${OHTTP_INNER_PORT})`);
+  for (const key of ohttpKeys) console.log(`Oblivious HTTP key config ${key.suite.name} ${key.config.toString("hex")}`);
+  console.log(`Oblivious HTTP inner listener 127.0.0.1:${OHTTP_INNER_PORT}`);
 
   // Forget which device key each person was signed for once a poll closes.
   require("./pollRetention.cjs").startPollRetention({ db, relayBaseURL: RELAY_BASE_URL });
