@@ -595,40 +595,49 @@ app.post("/sign-poll-create", async (req, res) => {
   }
 });
 
-// Closing a poll before its end time, or an open-ended poll (end_time 0)
-// at all, needs the poll authority's signature on the chain (core
-// pollrules.CloseMessage: "shyware-poll-close:v1:" + pollId), signed with
-// the same poll key and the same shared-secret gate as /sign-poll-create.
-app.post("/sign-poll-close", async (req, res) => {
-  const timestamp = new Date().toISOString();
-  const caller = {
-    ip: req.get("cf-connecting-ip") || req.ip,
-    directPeerIp: req.ip,
-    cfRay: req.get("cf-ray") || null
+// Poll lifecycle signatures (core pollrules), with the same poll key and the
+// same shared-secret gate as /sign-poll-create:
+//   /sign-poll-close  {poll_id}            "shyware-poll-close:v1:<poll>"
+//   /sign-poll-reopen {poll_id, end_time}  "shyware-poll-reopen:v1:<poll>:<end_time>"
+//   /sign-poll-delete {poll_id}            "shyware-poll-delete:v1:<poll>"
+// Closing only pauses a poll; reopen resumes it; delete erases the poll with
+// all its records (this enclave erases its own when the chain shows the
+// tombstone; see pollRetention.cjs).
+function pollLifecycleRoute(action, message) {
+  return async (req, res) => {
+    const timestamp = new Date().toISOString();
+    const caller = {
+      ip: req.get("cf-connecting-ip") || req.ip,
+      directPeerIp: req.ip,
+      cfRay: req.get("cf-ray") || null
+    };
+    const authHeader = req.get("authorization") || "";
+    const presented = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
+    if (!timingSafeEqual(presented, POLL_SIGNING_SHARED_SECRET)) {
+      await logPollCreateRequest({ timestamp, caller, action, outcome: "unauthorized", httpStatus: 401 });
+      return res.status(401).json({ error: "unauthorized" });
+    }
+    const body = req.body || {};
+    const msg = typeof body.poll_id === "string" && body.poll_id ? message(body) : null;
+    if (!msg) return res.status(400).json({ error: "poll_id is required (and end_time, 0 or later, to reopen)" });
+    try {
+      const signature = crypto.sign("sha256", Buffer.from(msg, "utf8"), {
+        key: POLL_PRIVATE_KEY_OBJ,
+        padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
+        saltLength: crypto.constants.RSA_PSS_SALTLEN_DIGEST
+      });
+      await logPollCreateRequest({ timestamp, caller, poll_id: body.poll_id, action, outcome: "signed", httpStatus: 200 });
+      res.json({ signature: signature.toString("base64") });
+    } catch (err) {
+      console.error(`sign-poll-${action} error:`, err.message);
+      res.status(500).json({ error: "internal error" });
+    }
   };
-  const authHeader = req.get("authorization") || "";
-  const presented = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
-  if (!timingSafeEqual(presented, POLL_SIGNING_SHARED_SECRET)) {
-    await logPollCreateRequest({ timestamp, caller, action: "close", outcome: "unauthorized", httpStatus: 401 });
-    return res.status(401).json({ error: "unauthorized" });
-  }
-  const { poll_id } = req.body || {};
-  if (typeof poll_id !== "string" || !poll_id) {
-    return res.status(400).json({ error: "poll_id is required" });
-  }
-  try {
-    const signature = crypto.sign("sha256", Buffer.from(`shyware-poll-close:v1:${poll_id}`, "utf8"), {
-      key: POLL_PRIVATE_KEY_OBJ,
-      padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
-      saltLength: crypto.constants.RSA_PSS_SALTLEN_DIGEST
-    });
-    await logPollCreateRequest({ timestamp, caller, poll_id, action: "close", outcome: "signed", httpStatus: 200 });
-    res.json({ signature: signature.toString("base64") });
-  } catch (err) {
-    console.error("sign-poll-close error:", err.message);
-    res.status(500).json({ error: "internal error" });
-  }
-});
+}
+app.post("/sign-poll-close", pollLifecycleRoute("close", (b) => `shyware-poll-close:v1:${b.poll_id}`));
+app.post("/sign-poll-reopen", pollLifecycleRoute("reopen", (b) =>
+  Number.isSafeInteger(b.end_time) && b.end_time >= 0 ? `shyware-poll-reopen:v1:${b.poll_id}:${b.end_time}` : null));
+app.post("/sign-poll-delete", pollLifecycleRoute("delete", (b) => `shyware-poll-delete:v1:${b.poll_id}`));
 
 // Same self-telemetry principle as logAttestRequest below -- this
 // service's own record of what it signed is the trusted vantage point, not
