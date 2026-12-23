@@ -597,9 +597,14 @@ app.post("/sign-poll-create", async (req, res) => {
 
 // Poll lifecycle signatures (core pollrules), with the same poll key and the
 // same shared-secret gate as /sign-poll-create:
-//   /sign-poll-close  {poll_id}            "shyware-poll-close:v1:<poll>"
-//   /sign-poll-reopen {poll_id, end_time}  "shyware-poll-reopen:v1:<poll>:<end_time>"
-//   /sign-poll-delete {poll_id}            "shyware-poll-delete:v1:<poll>"
+//   /sign-poll-close  {poll_id, round}            "shyware-poll-close:v2:<poll>:<round>"
+//   /sign-poll-reopen {poll_id, end_time, round}  "shyware-poll-reopen:v2:<poll>:<end_time>:<round>"
+//   /sign-poll-delete {poll_id}                   "shyware-poll-delete:v1:<poll>"
+// round is the poll's lifecycle_round as the chain reports it: from the
+// chain's lifecycle-round height a pause or resume is accepted only at its
+// round, so no one can replay one they have seen (core c18dee9). Without a
+// round the v1 messages are signed, which only a chain before that height
+// accepts.
 // Closing only pauses a poll; reopen resumes it; delete erases the poll with
 // all its records (this enclave erases its own when the chain shows the
 // tombstone; see pollRetention.cjs).
@@ -619,7 +624,7 @@ function pollLifecycleRoute(action, message) {
     }
     const body = req.body || {};
     const msg = typeof body.poll_id === "string" && body.poll_id ? message(body) : null;
-    if (!msg) return res.status(400).json({ error: "poll_id is required (and end_time, 0 or later, to reopen)" });
+    if (!msg) return res.status(400).json({ error: "poll_id is required (and end_time, 0 or later, to reopen; round, if given, a whole number)" });
     try {
       const signature = crypto.sign("sha256", Buffer.from(msg, "utf8"), {
         key: POLL_PRIVATE_KEY_OBJ,
@@ -634,9 +639,16 @@ function pollLifecycleRoute(action, message) {
     }
   };
 }
-app.post("/sign-poll-close", pollLifecycleRoute("close", (b) => `shyware-poll-close:v1:${b.poll_id}`));
-app.post("/sign-poll-reopen", pollLifecycleRoute("reopen", (b) =>
-  Number.isSafeInteger(b.end_time) && b.end_time >= 0 ? `shyware-poll-reopen:v1:${b.poll_id}:${b.end_time}` : null));
+const lifecycleRound = (b) => (b.round === undefined ? null : Number.isSafeInteger(b.round) && b.round >= 0 ? b.round : NaN);
+app.post("/sign-poll-close", pollLifecycleRoute("close", (b) => {
+  const r = lifecycleRound(b);
+  return Number.isNaN(r) ? null : r === null ? `shyware-poll-close:v1:${b.poll_id}` : `shyware-poll-close:v2:${b.poll_id}:${r}`;
+}));
+app.post("/sign-poll-reopen", pollLifecycleRoute("reopen", (b) => {
+  const r = lifecycleRound(b);
+  if (!Number.isSafeInteger(b.end_time) || b.end_time < 0 || Number.isNaN(r)) return null;
+  return r === null ? `shyware-poll-reopen:v1:${b.poll_id}:${b.end_time}` : `shyware-poll-reopen:v2:${b.poll_id}:${b.end_time}:${r}`;
+}));
 app.post("/sign-poll-delete", pollLifecycleRoute("delete", (b) => `shyware-poll-delete:v1:${b.poll_id}`));
 
 // Same self-telemetry principle as logAttestRequest below -- this
