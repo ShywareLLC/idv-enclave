@@ -4,7 +4,7 @@
 // identity provider and by the path asking (the evidence it holds):
 //
 //   via "didit"   (POST /attest: a device enrolled from a Didit verification)
-//     didit tenants    store entries, and "<tenant>/recovery/holder"
+//     didit tenants    voting polls, store entries, and "<tenant>/recovery/holder"
 //     identus tenants  "<tenant>/recovery/holder" only: Didit re-verification
 //                      is how a holder gets a credential re-issued
 //   via "identus" (POST /identus/attest: a verified credential presentation)
@@ -18,7 +18,7 @@
 const RECOVERY = (core, id) => core === "recovery" && id === "holder";
 const POLICY = {
   didit: {
-    didit: (core, id) => core === "store" || RECOVERY(core, id),
+    didit: (core, id) => core === "voting" || core === "store" || RECOVERY(core, id),
     identus: RECOVERY,
   },
   identus: {
