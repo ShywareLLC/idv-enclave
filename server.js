@@ -1354,7 +1354,8 @@ async function start() {
   for (const key of ohttpKeys) console.log(`Oblivious HTTP key config ${key.suite.name} ${key.config.toString("hex")}`);
   console.log(`Oblivious HTTP inner listener 127.0.0.1:${OHTTP_INNER_PORT}`);
 
-  // Forget which device key each person was signed for once a poll closes.
+  // Erase which device key each person was signed for when a poll is deleted
+  // (never at close: closing only pauses, and eligibility removal needs them).
   require("./pollRetention.cjs").startPollRetention({ db, relayBaseURL: RELAY_BASE_URL,
     // "<tenant>/voting/<poll>": the poll on whichever configured ledger has it.
     async lookupTenantPoll(scope) {
