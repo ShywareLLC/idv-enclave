@@ -39,6 +39,7 @@ function admissionFailureCode(error) {
     'Update does not own an active ballot': 'update_owner_mismatch',
     'Replacement ballot ID already exists': 'replacement_exists',
     'Unsupported admission envelope': 'invalid_envelope',
+    'Participant is restricted by the eligibility authority': 'eligibility_restricted',
   };
   return Object.hasOwn(codes, error?.message) ? codes[error.message] : 'admission_rejected';
 }
@@ -54,18 +55,30 @@ function enrollmentMessage(voterPubKey, scope, identityHash, weight) {
 
 // options.enrollmentScope: the scope enrollments were signed for (default the
 // poll id, as Thumbprint's relay has always used).
+// options.authorityActions: the poll's eligibility-authority records from the
+// ledger (eligibility.cjs); options.ownersOf(identity_hash): that
+// participant's ballot-ownership hashes. Every release drops rescinded
+// participants still listed, with their ballots, and refuses submissions from
+// restricted ones. options.removalOnly: a release with no submissions that
+// only publishes those removals (also on a paused poll; the chain allows
+// nothing else there).
 function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacons, now = Math.floor(Date.now() / 1000), reconciliationKey = null, recoveredDevices = [], options = {}) {
   const records = JSON.parse(snapshot.records);
   const poll = records.poll;
   const enrollmentScope = options.enrollmentScope || poll?.poll_id;
   const weighted = poll?.weighted === true;
-  if (records.contract !== 'shyvoting-inspection-v1' || !poll?.poll_id || poll.status === 'closed' || now < poll.start_time || (poll.end_time > 0 && now >= poll.end_time)) fail('Poll is not open');
+  const open = !(poll?.status === 'closed' || now < poll?.start_time || (poll?.end_time > 0 && now >= poll?.end_time));
+  if (records.contract !== 'shyvoting-inspection-v1' || !poll?.poll_id || (!open && !options.removalOnly)) fail('Poll is not open');
   const expectedRoot = hash(Buffer.from('shyvoting-state-v2:poll:' + poll.poll_id + '\0' + snapshot.records));
   if (expectedRoot !== snapshot.records_root) fail('Snapshot commitment mismatch');
-  if (!Array.isArray(submissions) || !submissions.length || submissions.length > 256) fail('Invalid admission batch');
+  if (!Array.isArray(submissions) || submissions.length > 256 || (options.removalOnly ? submissions.length : !submissions.length)) fail('Invalid admission batch');
   const ballots = new Map(records.votes.map(vote => [vote.ballot_id, { ...vote }]));
   const participants = new Map(records.voters.map(voter => [voter.identity_hash, { ...voter }]));
   if (ballots.size !== records.votes.length || participants.size !== records.voters.length || ballots.size !== participants.size) fail('Invalid two-list snapshot');
+  const eligibility = require('./eligibility.cjs');
+  const restricted = eligibility.activeActions(options.authorityActions);
+  const removed = restricted.size ? eligibility.applyRescissions(ballots, participants, restricted, options.ownersOf || (() => new Set())) : 0;
+  if (options.removalOnly && !removed) fail('Nothing to remove');
   let newEnrollments = 0;
   const usedSessions = new Set();
   for (const [submissionIndex, envelope] of submissions.entries()) {
@@ -73,6 +86,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
     const data = envelope.data;
     if (![2, 6].includes(envelope.type) || data?.scoping_id !== poll.poll_id) fail('Unsupported admission envelope');
     if (!hex32(data.voter_pub_key) || !hex32(data.identity_hash)) fail('Invalid enrollment identity or device key');
+    if (restricted.has(data.identity_hash)) fail('Participant is restricted by the eligibility authority');
     const nonce = envelope.type === 2 ? data.submission_nonce : data.new_submission_nonce;
     const choices = envelope.type === 2 ? data.choices : data.new_choices;
     if (!hex32(nonce) || !hex32(data.beacon_block_hash) || beacons[String(data.beacon_block_height)] !== data.beacon_block_hash) fail('Invalid nonce or stale ledger beacon');

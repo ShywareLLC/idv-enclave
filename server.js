@@ -940,7 +940,7 @@ app.post("/publication/admit", async (req, res) => {
     // buildSeparatedRelease; Didit is not re-asked by session id, which no
     // longer travels with ballots.
     const { buildSeparatedRelease, signSeparatedRelease } = require("./separatedPublication.cjs");
-    const release = buildSeparatedRelease(snapshot, submissions, crypto.createPublicKey(PUBLIC_KEY_PEM), await beaconResponse.json(), Math.floor(Date.now()/1000), reconciliationPublicKey, db.prepare("SELECT identity_hash,voter_pub_key,owner_hash FROM recovered_vote_devices WHERE poll_id=?").all(poll_id), VOTER_PQ_OPTIONS);
+    const release = buildSeparatedRelease(snapshot, submissions, crypto.createPublicKey(PUBLIC_KEY_PEM), await beaconResponse.json(), Math.floor(Date.now()/1000), reconciliationPublicKey, db.prepare("SELECT identity_hash,voter_pub_key,owner_hash FROM recovered_vote_devices WHERE poll_id=?").all(poll_id), { ...VOTER_PQ_OPTIONS, ...(await eligibilityOptions(poll_id)) });
     return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ, PQ_KEY));
   } catch (error) {
     if (Number.isInteger(error.submissionIndex)) {
@@ -949,6 +949,119 @@ app.post("/publication/admit", async (req, res) => {
       return res.status(403).json({ error: "Publication admission rejected", reason: code, submission_index: error.submissionIndex });
     }
     return res.status(503).json({ error: "Publication admission unavailable" });
+  }
+});
+
+// -- The delete-only eligibility authority (eligibility.cjs) -----------------
+// Thumbprint's operator delegates one Ed25519 key; the validator registers the
+// same key. Requests are self-authenticating (the authority's signature), and
+// come straight from the authority's tool: its naming of a participant (a
+// document key, or a Didit session) never passes through the relay. Nothing
+// here is stored: the ledger's records are the state.
+const eligibility = require("./eligibility.cjs");
+const ELIGIBILITY_KEY = (() => {
+  const hex = String(process.env.ELIGIBILITY_AUTHORITY_PUBKEY_HEX || "").toLowerCase();
+  if (!hex) return null;
+  if (!/^[0-9a-f]{64}$/.test(hex)) { console.error("ELIGIBILITY_AUTHORITY_PUBKEY_HEX is not an Ed25519 key; ignored"); return null; }
+  const key = eligibility.ed25519Key(hex);
+  if (key.export({ format: "der", type: "spki" }).equals(crypto.createPublicKey(PUBLIC_KEY_PEM).export({ format: "der", type: "spki" }))) {
+    console.error("The eligibility authority's key must not be this enclave's; ignored"); return null;
+  }
+  if (hex === String(process.env.RECONCILIATION_PUBLIC_KEY_HEX || "").toLowerCase()) {
+    console.error("The eligibility authority's key must not be the reconciling authority's; ignored"); return null;
+  }
+  return key;
+})();
+
+async function relayAuthorityActions(pollId) {
+  const r = await fetch(RELAY_BASE_URL.replace(/\/$/, "") + "/polls/" + encodeURIComponent(pollId) + "/authority-actions", { signal: AbortSignal.timeout(10000) });
+  if (!r.ok) throw new Error("Authority actions unavailable");
+  return r.json();
+}
+
+// The gate's eligibility inputs for one of Thumbprint's polls. Without a
+// delegated authority there are none to read.
+async function eligibilityOptions(pollId) {
+  if (!ELIGIBILITY_KEY) return {};
+  const authorityActions = await relayAuthorityActions(pollId);
+  const ownersOf = (identityHash) => eligibility.ownerHashes(pollId,
+    db.prepare("SELECT voter_pub_key FROM authorized_vote_devices WHERE poll_id=? AND identity_hash=?").all(pollId, identityHash).map((r) => r.voter_pub_key),
+    db.prepare("SELECT owner_hash FROM recovered_vote_devices WHERE poll_id=? AND identity_hash=?").all(pollId, identityHash).map((r) => r.owner_hash));
+  return { authorityActions, ownersOf };
+}
+
+async function relayInspection(pollId) {
+  const r = await fetch(RELAY_BASE_URL.replace(/\/$/, "") + "/polls/" + encodeURIComponent(pollId) + "/inspection", { signal: AbortSignal.timeout(10000) });
+  if (!r.ok) throw Object.assign(new Error("No such poll"), { status: r.status === 404 ? 404 : 503 });
+  return r.json();
+}
+
+// POST /eligibility/action {poll_id, action_type, action_nonce, reason,
+// target_commitment, referenced_action_id?, authority_sig, naming?, salt?}:
+// returns the co-signed tx 15 for the authority to submit. naming + salt open
+// target_commitment (adverse actions); a restore takes its participant from
+// the action it references.
+app.post("/eligibility/action", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (!ELIGIBILITY_KEY || !RELAY_BASE_URL) return res.status(501).json({ error: "No eligibility authority is delegated here" });
+  const body = req.body || {};
+  if (typeof body.poll_id !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(body.poll_id)) return res.status(400).json({ error: "Invalid poll" });
+  let verified;
+  try { verified = eligibility.verifyRequest(body, body.poll_id, ELIGIBILITY_KEY); } catch (error) { return res.status(403).json({ error: error.message }); }
+  try {
+    const [snapshot, actions] = await Promise.all([relayInspection(body.poll_id), relayAuthorityActions(body.poll_id)]);
+    if (JSON.parse(snapshot.records).poll?.poll_id !== body.poll_id) return res.status(404).json({ error: "No such poll" });
+    let identityHash;
+    if (body.action_type === "restore") {
+      const referenced = actions.find((a) => a.action_id === body.referenced_action_id);
+      const active = referenced && eligibility.activeActions(actions).get(referenced.identity_hash);
+      if (!active || active.action_id !== referenced.action_id || referenced.target_commitment !== body.target_commitment) return res.status(409).json({ error: "A restore must reference the participant's active action" });
+      identityHash = referenced.identity_hash;
+    } else {
+      const naming = String(body.naming || "");
+      const salt = /^[0-9a-f]{64}$/.test(String(body.salt || "")) ? Buffer.from(body.salt, "hex") : null;
+      if (!salt || !naming || naming.length > 256 || eligibility.targetCommitment(naming, salt) !== body.target_commitment) return res.status(403).json({ error: "The naming does not open the target commitment" });
+      if (naming.startsWith("document:")) {
+        identityHash = require("./identityHash.cjs").identityHashOf(naming.slice("document:".length), body.poll_id);
+      } else if (naming.startsWith("didit-session:")) {
+        const decision = await checkDiditSession(naming.slice("didit-session:".length));
+        if (decision.status !== "Approved") return res.status(422).json({ error: "That verification session is not approved" });
+        identityHash = documentIdentityHash(decision, body.poll_id);
+      } else {
+        return res.status(400).json({ error: "Name the participant by document or by verification session" });
+      }
+    }
+    const transaction = eligibility.buildActionTx(body, identityHash, verified.request, PRIVATE_KEY_OBJ, (m) => require("./pqKey.cjs").signPq(PQ_KEY, m));
+    try {
+      await auditChain.append(`eligibility-actions/${new Date().toISOString()}-${verified.id}.json`, JSON.stringify({ poll_id: body.poll_id, action_id: verified.id, action_type: body.action_type, timestamp: new Date().toISOString() }));
+    } catch (err) { console.error("eligibility audit log error:", err.message); }
+    return res.json(transaction);
+  } catch (error) {
+    return res.status(error.status === 404 ? 404 : 503).json({ error: error.status === 404 ? "No such poll" : "Eligibility authority unavailable" });
+  }
+});
+
+// POST /eligibility/flush {poll_id, issued_at, authority_sig}: a release that
+// only publishes the poll's pending rescissions, now rather than with the next
+// submission (and on a paused poll, the only release it takes).
+app.post("/eligibility/flush", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (!ELIGIBILITY_KEY || !RELAY_BASE_URL) return res.status(501).json({ error: "No eligibility authority is delegated here" });
+  const { poll_id, issued_at, authority_sig } = req.body || {};
+  const now = Math.floor(Date.now() / 1000);
+  if (typeof poll_id !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(poll_id) || !Number.isSafeInteger(issued_at) || Math.abs(now - issued_at) > 300 ||
+    !crypto.verify(null, eligibility.flushMessage(poll_id, issued_at), ELIGIBILITY_KEY, Buffer.from(String(authority_sig || ""), "base64"))) {
+    return res.status(403).json({ error: "Invalid eligibility authority signature" });
+  }
+  try {
+    const base = RELAY_BASE_URL.replace(/\/$/, "");
+    const [snapshot, beacons, options] = await Promise.all([relayInspection(poll_id), (await fetch(base + "/beacons", { signal: AbortSignal.timeout(10000) })).json(), eligibilityOptions(poll_id)]);
+    const { buildSeparatedRelease, signSeparatedRelease } = require("./separatedPublication.cjs");
+    const release = buildSeparatedRelease(snapshot, [], crypto.createPublicKey(PUBLIC_KEY_PEM), beacons, now, reconciliationPublicKey, [], { ...VOTER_PQ_OPTIONS, ...options, removalOnly: true });
+    return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ, PQ_KEY));
+  } catch (error) {
+    if (error.message === "Nothing to remove") return res.status(409).json({ error: "Nothing to remove" });
+    return res.status(503).json({ error: "Eligibility flush unavailable" });
   }
 });
 
