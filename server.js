@@ -1320,7 +1320,16 @@ async function start() {
   console.log(`Oblivious HTTP inner listener 127.0.0.1:${OHTTP_INNER_PORT}`);
 
   // Forget which device key each person was signed for once a poll closes.
-  require("./pollRetention.cjs").startPollRetention({ db, relayBaseURL: RELAY_BASE_URL });
+  require("./pollRetention.cjs").startPollRetention({ db, relayBaseURL: RELAY_BASE_URL,
+    // "<tenant>/voting/<poll>": the poll on whichever configured ledger has it.
+    async lookupTenantPoll(scope) {
+      const [tenant, core, id, extra] = scope.split("/");
+      if (core !== "voting" || extra !== undefined || !TENANT_ID.test(tenant || "") || !id) return null;
+      for (const rpc of Object.values(TWO_LIST_LEDGERS)) {
+        try { return await ledgerQuery(rpc, `/${tenant}/voting/poll/${id}`); } catch (e) { if (!e.notFound) throw e; }
+      }
+      return null;
+    } });
 
   if (TLS_KEY && TLS_CERT && fs.existsSync(TLS_KEY) && fs.existsSync(TLS_CERT)) {
     const https = require("https");

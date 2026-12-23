@@ -49,3 +49,30 @@ test('poll state', () => {
   assert.equal(pollClosed(null, NOW), false);
   assert.equal(pollClosed({ status: 'open', end_time: 0 }, NOW), false);
 });
+
+test('tenant polls are looked up on their ledger, not on Thumbprint relay, and forgotten once closed', async () => {
+  const d = new Database(':memory:');
+  d.exec('CREATE TABLE authorized_vote_devices(poll_id TEXT, identity_hash TEXT, voter_pub_key TEXT)');
+  for (const p of ['seda-haqq/voting/ended', 'seda-haqq/voting/open', 'seda-haqq/voting/unknown', 'seda-haqq/voting/down', 'bare'])
+    d.prepare('INSERT INTO authorized_vote_devices VALUES (?,?,?)').run(p, 'id', 'key');
+  const asked = [];
+  const lookupTenantPoll = async scope => {
+    asked.push(scope);
+    const id = scope.split('/').pop();
+    if (id === 'down') throw new Error('ledger down');
+    return { ended: { status: 'pending', end_time: NOW / 1000 - 1 }, open: { status: 'pending', end_time: NOW / 1000 + 60 } }[id] || null;
+  };
+  const relayAsked = [];
+  const relayFetch = async url => { relayAsked.push(url); return { ok: true, json: async () => ({ status: 'closed', end_time: 1 }) }; };
+  const result = await sweepClosedPolls({ db: d, relayBaseURL: 'https://relay.test', fetchImpl: relayFetch, now: () => NOW, lookupTenantPoll });
+  assert.deepEqual(result.cleared.sort(), ['bare', 'seda-haqq/voting/ended']);
+  assert.ok(relayAsked.every(u => !u.includes('seda-haqq')), 'no tenant scope goes to Thumbprint relay');
+  assert.equal(asked.length, 4);
+  const left = d.prepare('SELECT poll_id FROM authorized_vote_devices ORDER BY poll_id').all().map(r => r.poll_id);
+  assert.deepEqual(left, ['seda-haqq/voting/down', 'seda-haqq/voting/open', 'seda-haqq/voting/unknown'], 'kept while open, unknown or unreachable');
+  // Without a relay, tenant polls are still swept.
+  const d2 = new Database(':memory:');
+  d2.exec('CREATE TABLE authorized_vote_devices(poll_id TEXT, identity_hash TEXT, voter_pub_key TEXT)');
+  d2.prepare('INSERT INTO authorized_vote_devices VALUES (?,?,?)').run('seda-haqq/voting/ended', 'id', 'key');
+  assert.deepEqual((await sweepClosedPolls({ db: d2, relayBaseURL: '', now: () => NOW, lookupTenantPoll })).cleared, ['seda-haqq/voting/ended']);
+});

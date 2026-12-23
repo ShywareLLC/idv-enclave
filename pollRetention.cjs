@@ -12,6 +12,12 @@
 // A poll the relay doesn't know (404) is left alone: polls are created on
 // their first vote, and a retired chain's polls are cleared by
 // retire-polls.cjs.
+//
+// Tenant polls ("<tenant>/voting/<poll>" scopes) live on a shared ledger,
+// not on Thumbprint's relay: `lookupPoll(poll)` reads them there (server.js
+// passes the configured TWO_LIST_LEDGERS). Before 2026-12-23 the sweep asked
+// Thumbprint's relay for those too, got "not found", and so kept every
+// tenant poll's person-to-key records forever.
 
 const POLL_TABLES = ["consumed_sessions", "vote_recovery_sessions", "recovered_vote_devices", "authorized_vote_devices"];
 
@@ -21,8 +27,17 @@ function pollClosed(poll, nowMs) {
   return Number.isFinite(poll.end_time) && poll.end_time > 0 && poll.end_time * 1000 <= nowMs;
 }
 
-async function sweepClosedPolls({ db, relayBaseURL, fetchImpl = fetch, now = () => Date.now() }) {
-  if (!relayBaseURL) return { checked: 0, cleared: [] };
+async function relayPoll(relayBaseURL, fetchImpl, poll) {
+  if (!relayBaseURL) return null;
+  const response = await fetchImpl(`${relayBaseURL.replace(/\/$/, "")}/polls/${encodeURIComponent(poll)}`, { signal: AbortSignal.timeout(10000) });
+  return response.ok ? response.json() : null;
+}
+
+// lookupPoll(poll): the poll's record ({status, end_time}), or null when
+// unknown. Default: Thumbprint's relay for bare poll ids; a tenant scope with
+// no ledger lookup is unknown (left alone).
+async function sweepClosedPolls({ db, relayBaseURL, fetchImpl = fetch, now = () => Date.now(), lookupTenantPoll = null }) {
+  if (!relayBaseURL && !lookupTenantPoll) return { checked: 0, cleared: [] };
   const present = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => r.name));
   const tables = POLL_TABLES.filter(t => present.has(t));
   const polls = new Set();
@@ -31,12 +46,13 @@ async function sweepClosedPolls({ db, relayBaseURL, fetchImpl = fetch, now = () 
   for (const poll of polls) {
     let record;
     try {
-      const response = await fetchImpl(`${relayBaseURL.replace(/\/$/, "")}/polls/${encodeURIComponent(poll)}`, { signal: AbortSignal.timeout(10000) });
-      if (!response.ok) continue;
-      record = await response.json();
+      record = poll.includes("/")
+        ? (lookupTenantPoll ? await lookupTenantPoll(poll) : null)
+        : await relayPoll(relayBaseURL, fetchImpl, poll);
     } catch {
       continue;
     }
+    if (!record) continue;
     if (!pollClosed(record, now())) continue;
     db.transaction(() => { for (const t of tables) db.prepare(`DELETE FROM ${t} WHERE poll_id = ?`).run(poll); })();
     cleared.push(poll);
@@ -44,8 +60,8 @@ async function sweepClosedPolls({ db, relayBaseURL, fetchImpl = fetch, now = () 
   return { checked: polls.size, cleared };
 }
 
-function startPollRetention({ db, relayBaseURL, intervalMs = 10 * 60 * 1000, log = console.log }) {
-  const run = () => sweepClosedPolls({ db, relayBaseURL })
+function startPollRetention({ db, relayBaseURL, lookupTenantPoll = null, intervalMs = 10 * 60 * 1000, log = console.log }) {
+  const run = () => sweepClosedPolls({ db, relayBaseURL, lookupTenantPoll })
     .then(({ cleared }) => { if (cleared.length) log(`poll retention: forgot device records for ${cleared.length} closed poll(s)`); })
     .catch(err => log("poll retention error:", err.message));
   run();
