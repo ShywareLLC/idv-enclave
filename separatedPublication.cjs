@@ -1,4 +1,5 @@
 const crypto = require('node:crypto');
+const { signPq } = require('./pqKey.cjs');
 
 // The device signs the choices too (core ballotrules.VoterDeviceSigMessage /
 // BallotUpdateDeviceSigMessage): "[update:]nonce:poll:" + count, then each
@@ -125,10 +126,13 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
   return release;
 }
 
-function signSeparatedRelease(release, privateKey) {
+// pq: the enclave's ML-DSA-65 key (pqKey.cjs); when given, the release
+// carries both halves of the hybrid authority signature.
+function signSeparatedRelease(release, privateKey, pq) {
   const data = JSON.stringify(release);
   const message = crypto.createHash('sha256').update('shyvoting-separated-release-v1\0').update(data).digest();
-  return { type: 12, data: release, signature: crypto.sign(null, message, privateKey).toString('base64') };
+  const signaturePq = signPq(pq, message);
+  return { type: 12, data: release, signature: crypto.sign(null, message, privateKey).toString('base64'), ...(signaturePq ? { signature_pq: signaturePq } : {}) };
 }
 
 module.exports = { encodeChoices, deviceSigMessage, enrollmentMessage, buildSeparatedRelease, signSeparatedRelease, admissionFailureCode };

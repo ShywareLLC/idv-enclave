@@ -13,6 +13,7 @@
 // scope (enrollment and device signatures) = "<tenant>/<core>/<scoping_id>",
 // so an enrollment for one tenant's bucket is worthless for another's.
 const crypto = require('node:crypto');
+const { signPq } = require('./pqKey.cjs');
 
 const DOMAINS = { store: { domain: 'shystore', txType: 8 } };
 const MAX_PAYLOAD_BYTES = 64 * 1024;
@@ -111,11 +112,13 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
   };
 }
 
-function signTwoListRelease(core, release, privateKey) {
+// pq: the enclave's ML-DSA-65 key (pqKey.cjs); when given, both halves.
+function signTwoListRelease(core, release, privateKey, pq) {
   const spec = DOMAINS[core] || fail('Unsupported core');
   const data = JSON.stringify(release);
   const message = crypto.createHash('sha256').update(spec.domain + '-separated-release-v1\0').update(data).digest();
-  return { type: spec.txType, data: release, signature: crypto.sign(null, message, privateKey).toString('base64') };
+  const signaturePq = signPq(pq, message);
+  return { type: spec.txType, data: release, signature: crypto.sign(null, message, privateKey).toString('base64'), ...(signaturePq ? { signature_pq: signaturePq } : {}) };
 }
 
 module.exports = { DOMAINS, deviceMessage, ownerHash, recordsRoot, buildTwoListRelease, signTwoListRelease, admissionFailureCode };

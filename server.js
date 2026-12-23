@@ -130,6 +130,9 @@ require("./identityHash.cjs").configureIdentityHash(PRIVATE_KEY_OBJ);
 const PUBLIC_KEY_HEX = PUBLIC_KEY_OBJ.export({ type: "spki", format: "der" })
   .subarray(-32)
   .toString("hex");
+// The ML-DSA-65 half of the release authority (pqKey.cjs); null on a Node
+// without ML-DSA, and releases are then Ed25519-only.
+const PQ_KEY = require("./pqKey.cjs").loadOrGenerate(KEY_DIR);
 
 // -- Poll-creation signing key: separate RSA-2048 keypair, same
 // generated-once-never-exported pattern as the Ed25519 key above. Separate
@@ -357,7 +360,7 @@ app.get("/health", (_req, res) => {
 // Returns the enclave's own public key -- this is what an operator pins as
 // --didit-pubkey. Not secret; this is meant to be published/verifiable.
 app.get("/pubkey", (_req, res) => {
-  res.json({ publicKeyHex: PUBLIC_KEY_HEX, publicKeyPem: PUBLIC_KEY_PEM });
+  res.json({ publicKeyHex: PUBLIC_KEY_HEX, publicKeyPem: PUBLIC_KEY_PEM, ...(PQ_KEY ? { releasePqPublicKeyHex: PQ_KEY.publicKeyHex } : {}) });
 });
 
 // Returns the poll-creation signing key's public half -- this is what an
@@ -888,7 +891,7 @@ app.post("/publication/admit", async (req, res) => {
     // longer travels with ballots.
     const { buildSeparatedRelease, signSeparatedRelease } = require("./separatedPublication.cjs");
     const release = buildSeparatedRelease(snapshot, submissions, crypto.createPublicKey(PUBLIC_KEY_PEM), await beaconResponse.json(), Math.floor(Date.now()/1000), reconciliationPublicKey, db.prepare("SELECT identity_hash,voter_pub_key,owner_hash FROM recovered_vote_devices WHERE poll_id=?").all(poll_id));
-    return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ));
+    return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ, PQ_KEY));
   } catch (error) {
     if (Number.isInteger(error.submissionIndex)) {
       const code = require("./separatedPublication.cjs").admissionFailureCode(error);
@@ -947,7 +950,7 @@ async function admitTwoList(req, res) {
     const [snapshot, beacons] = await Promise.all([ledgerQuery(rpc, `/${tenant}/${core}/records/${scoping_id}`), ledgerBeacons(rpc)]);
     const release = buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPublicKey: crypto.createPublicKey(PUBLIC_KEY_PEM), beacons });
     if (release.scoping_id !== scoping_id) return res.status(403).json({ error: "Scope mismatch" });
-    return res.json(signTwoListRelease(core, release, PRIVATE_KEY_OBJ));
+    return res.json(signTwoListRelease(core, release, PRIVATE_KEY_OBJ, PQ_KEY));
   } catch (error) {
     if (Number.isInteger(error.submissionIndex)) {
       const code = admissionFailureCode(error);
@@ -974,7 +977,7 @@ async function admitTenantVoting(req, res) {
     if (poll?.poll_id !== scoping_id) return res.status(403).json({ error: "Poll scope mismatch" });
     const raKey = tenantReconcileKey(manifest);
     const release = buildSeparatedRelease(snapshot, submissions, crypto.createPublicKey(PUBLIC_KEY_PEM), beacons, Math.floor(Date.now() / 1000), raKey, [], { enrollmentScope: `${tenant}/voting/${scoping_id}` });
-    return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ));
+    return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ, PQ_KEY));
   } catch (error) {
     if (Number.isInteger(error.submissionIndex)) {
       const code = admissionFailureCode(error);
