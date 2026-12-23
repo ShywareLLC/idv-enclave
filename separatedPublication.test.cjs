@@ -138,3 +138,13 @@ test('hybrid voter keys: both halves checked, bound by the enclave, required fro
  // Without an enclave ML-DSA key, a PQ half can't be checked, so it is refused rather than ignored.
  assert.throws(()=>buildSeparatedRelease(snapshot(),[hybrid(2,['yes'],'a'.repeat(64))],authority.publicKey,{'1':beacon},100),/post-quantum enrollment/);
 });
+
+test('an open-ended poll (end_time 0) stays open until it is closed',()=>{
+ const saved=poll.end_time;
+ try{
+  poll.end_time=0;
+  assert.equal(build(snapshot(),[input(2,['yes'])]).ballots.length,1);
+  poll.end_time=50;
+  assert.throws(()=>build(snapshot(),[input(2,['yes'])]),/Poll is not open/);
+ }finally{poll.end_time=saved;}
+});

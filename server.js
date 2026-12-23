@@ -563,10 +563,10 @@ app.post("/sign-poll-create", async (req, res) => {
 
   const { poll_id, question, options, voting_method, start_time, end_time } = req.body || {};
   if (!poll_id || !question || !Array.isArray(options) || options.length < 2 ||
-      !voting_method || !start_time || !end_time) {
+      !voting_method || !start_time || end_time === undefined || end_time === null || end_time === "") {
     await logPollCreateRequest({ timestamp, caller, poll_id: poll_id || null, outcome: "bad_request", httpStatus: 400 });
     return res.status(400).json({
-      error: "poll_id, question, options (array, >=2), voting_method, start_time, end_time are required"
+      error: "poll_id, question, options (array, >=2), voting_method, start_time, end_time (0: open-ended) are required"
     });
   }
 
@@ -591,6 +591,41 @@ app.post("/sign-poll-create", async (req, res) => {
       timestamp, caller, poll_id: poll_id || null,
       outcome: "internal_error", errorMessage: err.message, httpStatus: 500
     });
+    res.status(500).json({ error: "internal error" });
+  }
+});
+
+// Closing a poll before its end time, or an open-ended poll (end_time 0)
+// at all, needs the poll authority's signature on the chain (core
+// pollrules.CloseMessage: "shyware-poll-close:v1:" + pollId), signed with
+// the same poll key and the same shared-secret gate as /sign-poll-create.
+app.post("/sign-poll-close", async (req, res) => {
+  const timestamp = new Date().toISOString();
+  const caller = {
+    ip: req.get("cf-connecting-ip") || req.ip,
+    directPeerIp: req.ip,
+    cfRay: req.get("cf-ray") || null
+  };
+  const authHeader = req.get("authorization") || "";
+  const presented = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
+  if (!timingSafeEqual(presented, POLL_SIGNING_SHARED_SECRET)) {
+    await logPollCreateRequest({ timestamp, caller, action: "close", outcome: "unauthorized", httpStatus: 401 });
+    return res.status(401).json({ error: "unauthorized" });
+  }
+  const { poll_id } = req.body || {};
+  if (typeof poll_id !== "string" || !poll_id) {
+    return res.status(400).json({ error: "poll_id is required" });
+  }
+  try {
+    const signature = crypto.sign("sha256", Buffer.from(`shyware-poll-close:v1:${poll_id}`, "utf8"), {
+      key: POLL_PRIVATE_KEY_OBJ,
+      padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
+      saltLength: crypto.constants.RSA_PSS_SALTLEN_DIGEST
+    });
+    await logPollCreateRequest({ timestamp, caller, poll_id, action: "close", outcome: "signed", httpStatus: 200 });
+    res.json({ signature: signature.toString("base64") });
+  } catch (err) {
+    console.error("sign-poll-close error:", err.message);
     res.status(500).json({ error: "internal error" });
   }
 });

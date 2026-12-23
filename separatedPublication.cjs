@@ -59,7 +59,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
   const poll = records.poll;
   const enrollmentScope = options.enrollmentScope || poll?.poll_id;
   const weighted = poll?.weighted === true;
-  if (records.contract !== 'shyvoting-inspection-v1' || !poll?.poll_id || poll.status === 'closed' || now < poll.start_time || now >= poll.end_time) fail('Poll is not open');
+  if (records.contract !== 'shyvoting-inspection-v1' || !poll?.poll_id || poll.status === 'closed' || now < poll.start_time || (poll.end_time > 0 && now >= poll.end_time)) fail('Poll is not open');
   const expectedRoot = hash(Buffer.from('shyvoting-state-v2:poll:' + poll.poll_id + '\0' + snapshot.records));
   if (expectedRoot !== snapshot.records_root) fail('Snapshot commitment mismatch');
   if (!Array.isArray(submissions) || !submissions.length || submissions.length > 256) fail('Invalid admission batch');
