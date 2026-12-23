@@ -1,5 +1,5 @@
 const crypto = require('node:crypto');
-const { signPq } = require('./pqKey.cjs');
+const { signPq, publicKeyFromHex, voterPqEnrollmentMessage, verifyPq } = require('./pqKey.cjs');
 
 // The device signs the choices too (core ballotrules.VoterDeviceSigMessage /
 // BallotUpdateDeviceSigMessage): "[update:]nonce:poll:" + count, then each
@@ -27,6 +27,9 @@ function admissionFailureCode(error) {
     'Unsupported submission identifier derivation': 'unsupported_derivation',
     'Invalid voter device signature': 'invalid_device_signature',
     'Invalid enrollment authority signature': 'invalid_enrollment_signature',
+    'Post-quantum voter key required': 'pq_voter_key_required',
+    'Invalid post-quantum voter signature': 'invalid_pq_device_signature',
+    'Invalid post-quantum enrollment signature': 'invalid_pq_enrollment_signature',
     'Invalid choices': 'invalid_choices',
     'Invalid ballot weight': 'invalid_weight',
     'Empty cast': 'empty_cast',
@@ -80,6 +83,18 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
     if (!weighted && data.weight !== undefined) fail('Invalid ballot weight');
     const enrollment = enrollmentMessage(data.voter_pub_key, enrollmentScope, data.identity_hash, weighted ? data.weight : undefined);
     if (!crypto.verify(null, enrollment, authorityPublicKey, signatureBytes(data.idv_attestation_sig))) fail('Invalid enrollment authority signature');
+    // Hybrid voter key: both halves, each bound by the enclave's own key of the
+    // same kind. Required from options.pqRequiredFrom (unix seconds); before
+    // that, a present ML-DSA-65 half is still always checked.
+    if (data.voter_pub_key_pq !== undefined || data.voter_sig_pq !== undefined || data.idv_attestation_sig_pq !== undefined) {
+      if (!options.pqPublicKey) fail('Invalid post-quantum enrollment signature');
+      let voterPq;
+      try { voterPq = publicKeyFromHex(data.voter_pub_key_pq); } catch { fail('Invalid post-quantum voter signature'); }
+      if (!verifyPq(options.pqPublicKey, voterPqEnrollmentMessage(data.voter_pub_key, data.voter_pub_key_pq, enrollmentScope, data.identity_hash, weighted ? data.weight : undefined), data.idv_attestation_sig_pq)) fail('Invalid post-quantum enrollment signature');
+      if (!verifyPq(voterPq, deviceMessage, data.voter_sig_pq)) fail('Invalid post-quantum voter signature');
+    } else if (Number.isSafeInteger(options.pqRequiredFrom) && now >= options.pqRequiredFrom && !data.recovery_authorization) {
+      fail('Post-quantum voter key required');
+    }
     if (!Array.isArray(choices) || new Set(choices).size !== choices.length || choices.some(choice => !poll.options.includes(choice)) || (choices.length && poll.voting_method === 'plurality' && choices.length !== 1)) fail('Invalid choices');
     const ballotID = hash(Buffer.concat([Buffer.from(data.beacon_block_hash, 'hex'), Buffer.from(nonce, 'hex')]));
     let owner = hash('partition-migration-auth:' + data.voter_pub_key + ':' + poll.poll_id);

@@ -38,4 +38,37 @@ function signPq(pq, message) {
   return pq ? crypto.sign(null, message, pq.privateKey).toString("base64") : undefined;
 }
 
-module.exports = { supported, loadOrGenerate, rawPublicHex, signPq };
+// ---- hybrid voter keys ------------------------------------------------
+// A per-poll voter key may be hybrid: Ed25519 (voter_pub_key) plus an
+// ML-DSA-65 key (voter_pub_key_pq, raw FIPS 204 bytes, hex) from its own
+// random seed -- never derived from the Ed25519 key, which a quantum
+// adversary holding the Ed25519 public key could recover. The enclave binds
+// both keys with its ML-DSA-65 key (idv_attestation_sig_pq); admission then
+// checks the voter's ML-DSA-65 signature next to the Ed25519 one.
+
+const PQ_PUB_HEX = /^[0-9a-f]{3904}$/; // 1952 bytes
+
+function publicKeyFromHex(hex) {
+  if (!PQ_PUB_HEX.test(hex || "")) throw new Error("voter_pub_key_pq must be a 1952-byte ML-DSA-65 key in hex");
+  return crypto.createPublicKey({ key: { kty: "AKP", alg: "ML-DSA-65", pub: Buffer.from(hex, "hex").toString("base64url") }, format: "jwk" });
+}
+
+/** What the enclave's ML-DSA-65 key signs to bind a hybrid voter key to an identity in a scope. */
+function voterPqEnrollmentMessage(voterPubKey, voterPubKeyPq, scope, identityHash, weight) {
+  const pqHash = crypto.createHash("sha256").update(Buffer.from(voterPubKeyPq, "hex")).digest("hex");
+  return crypto.createHash("sha256").update(["shyware-voter-pq-enrollment-v1", voterPubKey, pqHash, scope, identityHash,
+    ...(weight === undefined ? [] : ["weight:" + weight])].join("\n")).digest();
+}
+
+/** idv_attestation_sig_pq for a hybrid voter key, or undefined (no key on the request, or no ML-DSA on this runtime). */
+function attestVoterPq(pq, { voterPubKey, voterPubKeyPq, scope, identityHash, weight }) {
+  if (!pq || voterPubKeyPq === undefined) return undefined;
+  publicKeyFromHex(voterPubKeyPq);
+  return signPq(pq, voterPqEnrollmentMessage(voterPubKey, voterPubKeyPq, scope, identityHash, weight));
+}
+
+function verifyPq(publicKey, message, signatureBase64) {
+  try { return crypto.verify(null, Buffer.from(message), publicKey, Buffer.from(String(signatureBase64 || ""), "base64")); } catch { return false; }
+}
+
+module.exports = { supported, loadOrGenerate, rawPublicHex, signPq, PQ_PUB_HEX, publicKeyFromHex, voterPqEnrollmentMessage, attestVoterPq, verifyPq };

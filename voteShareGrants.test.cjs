@@ -178,3 +178,28 @@ test("without a scope policy, slash scopes are refused and polls still attest", 
   assert.equal((await call("/attest", attestBody(enrolled, "vaults-biz/store/vault-1", { ledger: "community" }))).status, 403);
   assert.equal((await call("/attest", attestBody(enrolled, "POLL-1"))).status, 200);
 });
+
+test("a hybrid ballot key: the MAC covers the ML-DSA-65 half and the enclave binds both keys with its own ML-DSA-65 key", async () => {
+  const { rawPublicHex, voterPqEnrollmentMessage } = require("./pqKey.cjs");
+  const enclavePq = crypto.generateKeyPairSync("ml-dsa-65");
+  const { call } = setup({ pqKey: enclavePq });
+  const enrolled = (await call("/device-secret/enroll", { session_id: "s1", user_id: "alice", enrollment_secret: ENROLL_SECRET })).body;
+  const pq = rawPublicHex(crypto.generateKeyPairSync("ml-dsa-65").publicKey);
+  const ballot = ({ macPq = pq, sentPq = pq } = {}) => {
+    const timestamp = new Date().toISOString();
+    return { user_id: "alice", device_id: enrolled.device_id, voter_pub_key: devicePub, voter_pub_key_pq: sentPq, poll_id: "poll-1", timestamp,
+      identity_key: enrolled.identity_key_hex, mac: hmacHex(enrolled.secret_hex, ballotKeyRequestMessage("alice", enrolled.device_id, devicePub, "poll-1", timestamp, macPq)) };
+  };
+  const ok = await call("/attest", ballot());
+  assert.equal(ok.status, 200);
+  const ed = crypto.createHash("sha256").update(devicePub + "poll-1" + ok.body.identity_hash).digest();
+  assert.equal(crypto.verify(null, ed, enclave.publicKey, Buffer.from(ok.body.idv_attestation_sig, "hex")), true, "the Ed25519 half is unchanged");
+  assert.equal(crypto.verify(null, voterPqEnrollmentMessage(devicePub, pq, "poll-1", ok.body.identity_hash), enclavePq.publicKey,
+    Buffer.from(ok.body.idv_attestation_sig_pq, "base64")), true);
+  const other = rawPublicHex(crypto.generateKeyPairSync("ml-dsa-65").publicKey);
+  assert.equal((await call("/attest", ballot({ sentPq: other }))).status, 403, "a PQ key swapped after the device MACed its own");
+  assert.equal((await call("/attest", ballot({ sentPq: "ab" }))).status, 400);
+  const plain = await call("/attest", (() => { const b = ballot(); delete b.voter_pub_key_pq; b.mac = hmacHex(enrolled.secret_hex, ballotKeyRequestMessage("alice", enrolled.device_id, devicePub, "poll-1", b.timestamp)); return b; })());
+  assert.equal(plain.status, 200);
+  assert.equal(plain.body.idv_attestation_sig_pq, undefined, "an Ed25519-only key gets an Ed25519-only attestation");
+});

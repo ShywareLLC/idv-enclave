@@ -105,3 +105,36 @@ test('device signatures cover the choices in the same encoding as core ballotrul
  assert.equal(deviceSigMessage(6, 'n2', 'poll', []), 'update:n2:poll:0');
  assert.equal(deviceSigMessage(6, 'n2', 'poll', ['a|b', 'été']), 'update:n2:poll:2|3:a|b|5:été');
 });
+
+test('hybrid voter keys: both halves checked, bound by the enclave, required from the activation time, and never released',()=>{
+ const {voterPqEnrollmentMessage,rawPublicHex}=require('./pqKey.cjs');
+ const enclavePq=crypto.generateKeyPairSync('ml-dsa-65'),voterPq=crypto.generateKeyPairSync('ml-dsa-65');
+ const pqPub=rawPublicHex(voterPq.publicKey);
+ const options={pqPublicKey:enclavePq.publicKey,pqRequiredFrom:50};
+ function hybrid(type,choices,nonce,old,{voterKey=voterPq.privateKey,enclaveKey=enclavePq.privateKey}={}){
+  const envelope=input(type,choices,nonce,old),data=envelope.data;
+  data.voter_pub_key_pq=pqPub;
+  data.idv_attestation_sig_pq=crypto.sign(null,voterPqEnrollmentMessage(voter,pqPub,'poll',identity),enclaveKey).toString('base64');
+  data.voter_sig_pq=crypto.sign(null,Buffer.from(deviceSigMessage(type,nonce,'poll',choices)),voterKey).toString('base64');
+  return envelope;
+ }
+ const b=(state,inputs,now=100)=>buildSeparatedRelease(state,inputs,authority.publicKey,{'1':beacon},now,null,[],options);
+ const first=b(snapshot(),[hybrid(2,['yes'],'a'.repeat(64))]);
+ assert.equal(first.ballots.length,1);
+ const wire=JSON.stringify(signSeparatedRelease(first,authority.privateKey));
+ for(const field of ['voter_pub_key_pq','voter_sig_pq','idv_attestation_sig_pq',pqPub.slice(0,64)])assert.equal(wire.includes(field),false,field);
+ const changed=b(snapshot(first.ballots,first.participants),[hybrid(6,['no'],'d'.repeat(64),first.ballots[0].ballot_id)]);
+ assert.deepEqual(changed.ballots[0].choices,['no']);
+ // A forged ML-DSA half (another key) fails, whichever half it is.
+ const stranger=crypto.generateKeyPairSync('ml-dsa-65').privateKey;
+ assert.throws(()=>b(snapshot(),[hybrid(2,['yes'],'a'.repeat(64),undefined,{voterKey:stranger})]),/post-quantum voter signature/);
+ assert.throws(()=>b(snapshot(),[hybrid(2,['yes'],'a'.repeat(64),undefined,{enclaveKey:stranger})]),/post-quantum enrollment signature/);
+ // A swapped PQ key: the enclave's binding no longer matches.
+ const swapped=hybrid(2,['yes'],'a'.repeat(64));swapped.data.voter_pub_key_pq=rawPublicHex(crypto.generateKeyPairSync('ml-dsa-65').publicKey);
+ assert.throws(()=>b(snapshot(),[swapped]),/post-quantum/);
+ // Ed25519-only: accepted before the activation time, refused from it.
+ assert.equal(b(snapshot(),[input(2,['yes'])],49).ballots.length,1);
+ assert.throws(()=>b(snapshot(),[input(2,['yes'])],100),/Post-quantum voter key required/);
+ // Without an enclave ML-DSA key, a PQ half can't be checked, so it is refused rather than ignored.
+ assert.throws(()=>buildSeparatedRelease(snapshot(),[hybrid(2,['yes'],'a'.repeat(64))],authority.publicKey,{'1':beacon},100),/post-quantum enrollment/);
+});

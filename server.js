@@ -133,6 +133,11 @@ const PUBLIC_KEY_HEX = PUBLIC_KEY_OBJ.export({ type: "spki", format: "der" })
 // The ML-DSA-65 half of the release authority (pqKey.cjs); null on a Node
 // without ML-DSA, and releases are then Ed25519-only.
 const PQ_KEY = require("./pqKey.cjs").loadOrGenerate(KEY_DIR);
+// Hybrid voter keys (pqKey.cjs): a present ML-DSA-65 half is always checked;
+// VOTER_PQ_REQUIRED_FROM (unix seconds) makes it required for casts and
+// device updates from then on.
+const VOTER_PQ_OPTIONS = { pqPublicKey: PQ_KEY ? PQ_KEY.publicKey : null,
+  pqRequiredFrom: /^\d+$/.test(process.env.VOTER_PQ_REQUIRED_FROM || "") ? Number(process.env.VOTER_PQ_REQUIRED_FROM) : null };
 
 // -- Poll-creation signing key: separate RSA-2048 keypair, same
 // generated-once-never-exported pattern as the Ed25519 key above. Separate
@@ -751,6 +756,7 @@ app.post("/voter-reveal/identity", async (req, res) => {
 require("./voteShareGrants.cjs").installVoteShareRoutes(app, {
   db,
   privateKey: PRIVATE_KEY_OBJ,
+  pqKey: PQ_KEY,
   documentKeyOf(decision) {
     const idv = decision.id_verification || {};
     if (!idv.document_number) return null;
@@ -890,7 +896,7 @@ app.post("/publication/admit", async (req, res) => {
     // buildSeparatedRelease; Didit is not re-asked by session id, which no
     // longer travels with ballots.
     const { buildSeparatedRelease, signSeparatedRelease } = require("./separatedPublication.cjs");
-    const release = buildSeparatedRelease(snapshot, submissions, crypto.createPublicKey(PUBLIC_KEY_PEM), await beaconResponse.json(), Math.floor(Date.now()/1000), reconciliationPublicKey, db.prepare("SELECT identity_hash,voter_pub_key,owner_hash FROM recovered_vote_devices WHERE poll_id=?").all(poll_id));
+    const release = buildSeparatedRelease(snapshot, submissions, crypto.createPublicKey(PUBLIC_KEY_PEM), await beaconResponse.json(), Math.floor(Date.now()/1000), reconciliationPublicKey, db.prepare("SELECT identity_hash,voter_pub_key,owner_hash FROM recovered_vote_devices WHERE poll_id=?").all(poll_id), VOTER_PQ_OPTIONS);
     return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ, PQ_KEY));
   } catch (error) {
     if (Number.isInteger(error.submissionIndex)) {
@@ -976,7 +982,7 @@ async function admitTenantVoting(req, res) {
     const poll = JSON.parse(snapshot.records).poll;
     if (poll?.poll_id !== scoping_id) return res.status(403).json({ error: "Poll scope mismatch" });
     const raKey = tenantReconcileKey(manifest);
-    const release = buildSeparatedRelease(snapshot, submissions, crypto.createPublicKey(PUBLIC_KEY_PEM), beacons, Math.floor(Date.now() / 1000), raKey, [], { enrollmentScope: `${tenant}/voting/${scoping_id}` });
+    const release = buildSeparatedRelease(snapshot, submissions, crypto.createPublicKey(PUBLIC_KEY_PEM), beacons, Math.floor(Date.now() / 1000), raKey, [], { enrollmentScope: `${tenant}/voting/${scoping_id}`, ...VOTER_PQ_OPTIONS });
     return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ, PQ_KEY));
   } catch (error) {
     if (Number.isInteger(error.submissionIndex)) {

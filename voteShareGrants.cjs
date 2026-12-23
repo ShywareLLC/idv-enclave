@@ -30,6 +30,7 @@
 
 const crypto = require("node:crypto");
 const { identityHashOf } = require("./identityHash.cjs");
+const { PQ_PUB_HEX, attestVoterPq } = require("./pqKey.cjs");
 
 // Firebase UIDs, including Apple sign-in ones ("apple:001234.abc….0456").
 const UID = /^[A-Za-z0-9:._-]{1,128}$/;
@@ -149,14 +150,17 @@ function delegateRequestMessage(userId, deviceId, expiresAt, timestamp) {
 const MAX_DELEGATION_MS = 65 * 60 * 1000;
 
 /// The ballot request the device MACs (no session id anywhere).
-function ballotKeyRequestMessage(userId, deviceId, voterPubKeyHex, pollId, timestamp) {
-  return ["shyware-ballot-key-request-v1", userId, deviceId, voterPubKeyHex, pollId, timestamp].join("\n");
+// A hybrid key's request also MACs the hash of its ML-DSA-65 half, so the
+// post-quantum key can't be swapped on the way in.
+function ballotKeyRequestMessage(userId, deviceId, voterPubKeyHex, pollId, timestamp, voterPubKeyPqHex) {
+  return ["shyware-ballot-key-request-v1", userId, deviceId, voterPubKeyHex, pollId, timestamp,
+    ...(voterPubKeyPqHex === undefined ? [] : ["pq:" + crypto.createHash("sha256").update(Buffer.from(voterPubKeyPqHex, "hex")).digest("hex")])].join("\n");
 }
 
 // checkScope(scope, body): null when the scope may be attested, else an
 // error message. A voting poll id has no "/"; "tenant/core/id" scopes on a
 // shyware ledger are only for tenants whose identity provider is Didit.
-function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, firebaseUidOf, documentKeyOf, checkScope = async (scope) => (scope.includes("/") ? "Ledger scopes are not configured" : null), log = async () => {}, logAttest = async () => {}, now = () => Date.now() }) {
+function installVoteShareRoutes(app, { db, privateKey, pqKey = null, checkDiditSession, firebaseUidOf, documentKeyOf, checkScope = async (scope) => (scope.includes("/") ? "Ledger scopes are not configured" : null), log = async () => {}, logAttest = async () => {}, now = () => Date.now() }) {
   createDeviceSecretTables(db);
   // Sessions are kept as hashes: the table itself never holds a usable id.
   const sessionHash = (id) => crypto.createHash("sha256").update(id, "utf8").digest("hex");
@@ -296,7 +300,11 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
   app.post("/attest", async (req, res) => {
     res.set("Cache-Control", "no-store");
     const timestamp = new Date(now()).toISOString();
-    const { user_id, device_id, voter_pub_key, poll_id, timestamp: requestedAt, mac, identity_key } = req.body || {};
+    const { user_id, device_id, voter_pub_key, voter_pub_key_pq, poll_id, timestamp: requestedAt, mac, identity_key } = req.body || {};
+    if (voter_pub_key_pq !== undefined && !PQ_PUB_HEX.test(voter_pub_key_pq)) {
+      await logAttest({ timestamp, outcome: "bad_request", httpStatus: 400 });
+      return res.status(400).json({ error: "voter_pub_key_pq must be a 1952-byte ML-DSA-65 key in hex" });
+    }
     if (typeof user_id !== "string" || !UID.test(user_id) || typeof device_id !== "string" || !DEVICE_ID.test(device_id)
         || typeof voter_pub_key !== "string" || !PUB_HEX.test(voter_pub_key) || typeof poll_id !== "string" || !poll_id || poll_id.length > 128
         || typeof mac !== "string" || !MAC_HEX.test(mac) || typeof identity_key !== "string" || !PUB_HEX.test(identity_key)
@@ -312,7 +320,7 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
       await logAttest({ timestamp, outcome: "scope_refused", httpStatus: 403 });
       return res.status(403).json({ error: refused, code: "scope_refused" });
     }
-    const device = provenDevice(db, user_id, device_id, ballotKeyRequestMessage(user_id, device_id, voter_pub_key, poll_id, requestedAt).split("\n"), mac, now());
+    const device = provenDevice(db, user_id, device_id, ballotKeyRequestMessage(user_id, device_id, voter_pub_key, poll_id, requestedAt, voter_pub_key_pq).split("\n"), mac, now());
     if (!device) {
       await logAttest({ timestamp, poll_id, outcome: "device_proof_failed", httpStatus: 403 });
       return res.status(403).json({ error: "This device isn't enrolled for this account", code: "device_not_enrolled" });
@@ -331,7 +339,8 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
     // or which: identity_hash next to voter_pub_key would let anyone reading
     // the bucket match a person to their ballot's public ownership hash.
     await logAttest({ timestamp, poll_id, outcome: "signed", httpStatus: 200 });
-    return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, poll_id });
+    const pqSig = attestVoterPq(pqKey, { voterPubKey: voter_pub_key, voterPubKeyPq: voter_pub_key_pq, scope: poll_id, identityHash });
+    return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, poll_id, ...(pqSig ? { idv_attestation_sig_pq: pqSig } : {}) });
   });
 }
 
