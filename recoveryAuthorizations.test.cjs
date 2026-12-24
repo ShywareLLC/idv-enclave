@@ -41,3 +41,23 @@ test('biometric recovery requires explicit liveness and face-match approval',()=
  assert.equal(Boolean(approvedBiometricDecision({status:'Approved',liveness:{status:'Approved'},face_match:{status:'Approved'}})),true);
  assert.equal(Boolean(approvedBiometricDecision({status:'Approved',liveness_checks:[{status:'Approved'}],face_matches:[{status:'Declined'}]})),false);
 });
+
+// The identity half is hybrid: the enclave's ML-DSA-65 key signs the same
+// digest. A present PQ half is always checked; from the deadline it is required.
+test('the recovery identity half carries and checks an ML-DSA-65 signature', () => {
+  const pq = crypto.generateKeyPairSync('ml-dsa-65');
+  const data = { scoping_id: 'p', identity_hash: 'a'.repeat(64), old_submission_id: 'b'.repeat(64), voter_pub_key: 'c'.repeat(64), new_submission_nonce: 'd'.repeat(64), new_choices: ['yes'] };
+  const sign = (a) => ({ ...a, reconciliation_signature: crypto.sign(null, crypto.createHash('sha256').update('shyvoting-reconcile-v1\0' + a.payload).digest(), reconcile.privateKey).toString('base64') });
+  const hybrid = sign(createRecoveryApproval(data, data.old_submission_id, '', identity.privateKey, 100, pq));
+  assert.ok(hybrid.identity_signature_pq);
+  const opts = { pqPublicKey: pq.publicKey };
+  assert.doesNotThrow(() => verifyRecoveryApproval(data, hybrid, identity.publicKey, reconcile.publicKey, 100, opts));
+  assert.doesNotThrow(() => verifyRecoveryApproval(data, hybrid, identity.publicKey, reconcile.publicKey, 100, { ...opts, pqRequired: true }));
+  const other = crypto.generateKeyPairSync('ml-dsa-65');
+  assert.throws(() => verifyRecoveryApproval(data, hybrid, identity.publicKey, reconcile.publicKey, 100, { pqPublicKey: other.publicKey }), /post-quantum/);
+  const plain = sign(createRecoveryApproval(data, data.old_submission_id, '', identity.privateKey, 100));
+  assert.equal(plain.identity_signature_pq, undefined);
+  assert.doesNotThrow(() => verifyRecoveryApproval(data, plain, identity.publicKey, reconcile.publicKey, 100, opts), 'before the deadline an Ed25519-only approval still verifies');
+  assert.throws(() => verifyRecoveryApproval(data, plain, identity.publicKey, reconcile.publicKey, 100, { ...opts, pqRequired: true }), /post-quantum/);
+  assert.throws(() => verifyRecoveryApproval(data, { ...hybrid, identity_signature_pq: plain.identity_signature }, identity.publicKey, reconcile.publicKey, 100, opts), /post-quantum/);
+});

@@ -927,7 +927,7 @@ require('./voteRecovery.cjs').installVoteRecovery({app, db,
  authorize: req => Boolean(PUBLICATION_ADMISSION_SECRET) && timingSafeEqual((req.get('authorization') || '').replace(/^Bearer /,''), PUBLICATION_ADMISSION_SECRET),
  checkDiditSession, documentIdentityHash, extractFirebaseUidFromVendorData,
  relayBaseURL: RELAY_BASE_URL,
- getApiKey: () => diditApiKey, privateKey: PRIVATE_KEY_OBJ, workflowID: process.env.RECOVERY_BIOMETRIC_WORKFLOW_ID,
+ getApiKey: () => diditApiKey, privateKey: PRIVATE_KEY_OBJ, pqKey: PQ_KEY, workflowID: process.env.RECOVERY_BIOMETRIC_WORKFLOW_ID,
 });
 
 app.post("/publication/admit", async (req, res) => {
@@ -1353,7 +1353,7 @@ app.post("/recovery/tenant/authorize", async (req, res) => {
     if (!records.voters.some((v) => v.identity_hash === data.identity_hash)) return res.status(404).json({ error: "No active ballot exists for this participant", code: "no_ballot" });
     if (!records.votes.some((v) => v.ballot_id === data.old_submission_id)) return res.status(409).json({ error: "Recovery target changed; retry", code: "target_changed" });
     const { createRecoveryApproval } = require("./recoveryAuthorizations.cjs");
-    return res.json(createRecoveryApproval(data, data.old_submission_id, "", PRIVATE_KEY_OBJ));
+    return res.json(createRecoveryApproval(data, data.old_submission_id, "", PRIVATE_KEY_OBJ, undefined, PQ_KEY));
   } catch (e) {
     return res.status(e.notFound ? 404 : 503).json({ error: "Recovery lookup unavailable" });
   }

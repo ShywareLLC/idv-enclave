@@ -106,7 +106,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
       try { voterPq = publicKeyFromHex(data.voter_pub_key_pq); } catch { fail('Invalid post-quantum voter signature'); }
       if (!verifyPq(options.pqPublicKey, voterPqEnrollmentMessage(data.voter_pub_key, data.voter_pub_key_pq, enrollmentScope, data.identity_hash, weighted ? data.weight : undefined), data.idv_attestation_sig_pq)) fail('Invalid post-quantum enrollment signature');
       if (!verifyPq(voterPq, deviceMessage, data.voter_sig_pq)) fail('Invalid post-quantum voter signature');
-    } else if (Number.isSafeInteger(options.pqRequiredFrom) && now >= options.pqRequiredFrom && !data.recovery_authorization) {
+    } else if (Number.isSafeInteger(options.pqRequiredFrom) && now >= options.pqRequiredFrom) {
       fail('Post-quantum voter key required');
     }
     if (!Array.isArray(choices) || new Set(choices).size !== choices.length || choices.some(choice => !poll.options.includes(choice)) || (choices.length && poll.voting_method === 'plurality' && choices.length !== 1)) fail('Invalid choices');
@@ -119,7 +119,8 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
       if (recovered && target?.voter_pub_key_hash !== owner) owner = recovered.owner_hash;
     }
     if (envelope.type === 6 && data.recovery_authorization) {
-      require('./recoveryAuthorizations.cjs').verifyRecoveryApproval(data, data.recovery_authorization, authorityPublicKey, reconciliationKey, now);
+      require('./recoveryAuthorizations.cjs').verifyRecoveryApproval(data, data.recovery_authorization, authorityPublicKey, reconciliationKey, now,
+        { pqPublicKey: options.pqPublicKey, pqRequired: Number.isSafeInteger(options.pqRequiredFrom) && now >= options.pqRequiredFrom });
       const previous = ballots.get(data.old_submission_id) || ballots.get(ballotID);
       if (!previous) fail('Recovery target is absent');
       owner = previous.voter_pub_key_hash;
