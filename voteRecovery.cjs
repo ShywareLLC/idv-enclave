@@ -14,26 +14,71 @@ function installVoteRecovery({app,db,authorize,checkDiditSession,documentIdentit
   })();
  }
  async function identity(enrollment,user,poll){const d=await checkDiditSession(enrollment);if(d.status!=='Approved'||extractFirebaseUidFromVendorData(d)!==user)throw Error('Identity authentication failed');return {decision:d,hash:documentIdentityHash(d,poll)}}
+ // A fresh Didit session that matches the person's face against the portrait
+ // from their enrollment: what proves the same person is present now.
+ class PortraitUnavailable extends Error {}
+ async function biometricSession(user_id,enrollment_session_id,scope,purpose){
+  const verified=await identity(enrollment_session_id,user_id,scope);
+  const portrait=verified.decision.id_verification?.portrait_image || verified.decision.id_verification?.portrait_image_url;
+  if(typeof portrait!=='string'||!portrait.startsWith('https://'))throw new PortraitUnavailable();
+  const image=await fetch(portrait,{signal:AbortSignal.timeout(10000),redirect:'error'});
+  if(!image.ok)throw Error('Enrollment portrait unavailable');
+  const bytes=await streamBytes(image.body,1024*1024);
+  const challenge=crypto.randomBytes(32).toString('hex');
+  const response=await fetch('https://verification.didit.me/v3/session/',{method:'POST',headers:{'x-api-key':getApiKey(),'Content-Type':'application/json'},body:JSON.stringify({workflow_id:workflowID,portrait_image:bytes.toString('base64'),callback:'https://youinpolitics.com/verification-complete',vendor_data:JSON.stringify({userId:user_id,purpose,challenge})}),signal:AbortSignal.timeout(15000)});
+  if(!response.ok)throw Error('Biometric session creation unavailable');
+  const session=await response.json();const sessionID=session.session_id;const url=session.url||session.session_url;
+  if(typeof sessionID!=='string'||typeof url!=='string'||!url.startsWith('https://'))throw Error('Invalid biometric session');
+  return {session_id:sessionID,url};
+ }
  app.post('/recovery/vote/start',async(req,res)=>{
   if(!authorize(req))return res.status(401).json({error:'unauthorized'});
   const {user_id,enrollment_session_id,scoping_id,voter_pub_key}=req.body||{};
   if(!user_id||!enrollment_session_id||!scoping_id||!require('./pqKey.cjs').PUB_HEX.test(voter_pub_key||'')||!workflowID)return res.status(503).json({error:'Biometric recovery is unavailable'});
   try{
-   const verified=await identity(enrollment_session_id,user_id,scoping_id);
-   const portrait=verified.decision.id_verification?.portrait_image || verified.decision.id_verification?.portrait_image_url;
-   if(typeof portrait!=='string'||!portrait.startsWith('https://'))return res.status(409).json({error:'Enrollment portrait is unavailable for biometric recovery'});
-   const image=await fetch(portrait,{signal:AbortSignal.timeout(10000),redirect:'error'});
-   if(!image.ok)throw Error('Enrollment portrait unavailable');
-   const bytes=await streamBytes(image.body,1024*1024);
-   const challenge=crypto.randomBytes(32).toString('hex');
-   const response=await fetch('https://verification.didit.me/v3/session/',{method:'POST',headers:{'x-api-key':getApiKey(),'Content-Type':'application/json'},body:JSON.stringify({workflow_id:workflowID,portrait_image:bytes.toString('base64'),callback:'https://youinpolitics.com/verification-complete',vendor_data:JSON.stringify({userId:user_id,purpose:'vote_reconcile',challenge})}),signal:AbortSignal.timeout(15000)});
-   if(!response.ok)throw Error('Biometric session creation unavailable');
-   const session=await response.json();const sessionID=session.session_id;const url=session.url||session.session_url;
-   if(typeof sessionID!=='string'||typeof url!=='string'||!url.startsWith('https://'))throw Error('Invalid biometric session');
+   const session=await biometricSession(user_id,enrollment_session_id,scoping_id,'vote_reconcile');
    db.prepare('DELETE FROM vote_recovery_sessions WHERE created_at < ?').run(Date.now()-15*60*1000);
-   db.prepare('INSERT INTO vote_recovery_sessions(session_id,enrollment_session_id,poll_id,voter_pub_key,user_id,created_at) VALUES (?,?,?,?,?,?)').run(sessionID,enrollment_session_id,scoping_id,voter_pub_key,user_id,Date.now());
-   res.json({session_id:sessionID,url});
-  }catch{return res.status(503).json({error:'Biometric recovery is temporarily unavailable'})}
+   db.prepare('INSERT INTO vote_recovery_sessions(session_id,enrollment_session_id,poll_id,voter_pub_key,user_id,created_at) VALUES (?,?,?,?,?,?)').run(session.session_id,enrollment_session_id,scoping_id,voter_pub_key,user_id,Date.now());
+   res.json(session);
+  }catch(error){
+   if(error instanceof PortraitUnavailable)return res.status(409).json({error:'Enrollment portrait is unavailable for biometric recovery'});
+   return res.status(503).json({error:'Biometric recovery is temporarily unavailable'});
+  }
+ });
+
+ // Clearing a blocked device key. The relay blocks an App Attest key that
+ // shows tampering or serves more than one person (core services/attest
+ // DeviceMemory); a fresh, portrait-matched scan of the account's own person
+ // clears it. The key id only names what to clear: nothing here links it to
+ // an identity hash, a poll or a ballot. Each scan clears one key, once.
+ db.exec(`CREATE TABLE IF NOT EXISTS device_clear_sessions(session_id TEXT PRIMARY KEY,enrollment_session_id TEXT NOT NULL,key_id TEXT NOT NULL,user_id TEXT NOT NULL,created_at INTEGER NOT NULL)`);
+ const KEY_ID=/^[A-Za-z0-9+/=_-]{16,128}$/;
+ app.post('/recovery/device/start',async(req,res)=>{
+  if(!authorize(req))return res.status(401).json({error:'unauthorized'});
+  const {user_id,enrollment_session_id,key_id}=req.body||{};
+  if(!user_id||!enrollment_session_id||!KEY_ID.test(key_id||'')||!workflowID)return res.status(503).json({error:'Verification is unavailable'});
+  try{
+   const session=await biometricSession(user_id,enrollment_session_id,'device-clear','device_clear');
+   db.prepare('DELETE FROM device_clear_sessions WHERE created_at < ?').run(Date.now()-15*60*1000);
+   db.prepare('INSERT INTO device_clear_sessions(session_id,enrollment_session_id,key_id,user_id,created_at) VALUES (?,?,?,?,?)').run(session.session_id,enrollment_session_id,key_id,user_id,Date.now());
+   res.json(session);
+  }catch(error){
+   if(error instanceof PortraitUnavailable)return res.status(409).json({error:'Enrollment portrait is unavailable; verify your identity again from Profile'});
+   return res.status(503).json({error:'Verification is temporarily unavailable'});
+  }
+ });
+ app.post('/recovery/device/clear',async(req,res)=>{
+  if(!authorize(req))return res.status(401).json({error:'unauthorized'});
+  const {user_id,session_id,enrollment_session_id,key_id}=req.body||{};
+  try{
+   const row=db.prepare('SELECT * FROM device_clear_sessions WHERE session_id=?').get(session_id);
+   if(!row||row.user_id!==user_id||row.enrollment_session_id!==enrollment_session_id||row.key_id!==key_id||Date.now()-row.created_at>15*60*1000)return res.status(428).json({error:'A fresh verification is required'});
+   const decision=await checkDiditSession(session_id);
+   if(!approvedBiometricDecision(decision)||extractFirebaseUidFromVendorData(decision)!==user_id)return res.status(403).json({error:'Verification did not pass'});
+   await identity(enrollment_session_id,user_id,'device-clear');
+   db.prepare('DELETE FROM device_clear_sessions WHERE session_id=?').run(session_id);
+   return res.json({cleared:true});
+  }catch{return res.status(503).json({error:'Verification is temporarily unavailable'})}
  });
  async function historicalTarget(verified,poll,enrollment,records){
   const keys=new Set(db.prepare('SELECT voter_pub_key FROM authorized_vote_devices WHERE poll_id=? AND identity_hash=?').all(poll,verified.hash).map(r=>r.voter_pub_key));

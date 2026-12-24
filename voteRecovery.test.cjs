@@ -67,3 +67,36 @@ test('existing recovery registry gains labels without changing cryptographic fie
   });
  }finally{db.close()}
 });
+
+test('a fresh portrait-matched scan clears one blocked device key, once', async()=>{
+ const db=new Database(':memory:');
+ db.exec('CREATE TABLE consumed_sessions(session_id TEXT,voter_pub_key TEXT,poll_id TEXT)');
+ const handlers=new Map();const app={post:(path,fn)=>handlers.set(path,fn)};
+ let biometric={status:'Approved',vendor_data:'alice'};
+ const initial={status:'Approved',vendor_data:'alice',id_verification:{portrait_image:'https://provider.test/portrait'}};
+ installVoteRecovery({app,db,authorize:()=>true,checkDiditSession:async id=>id==='enrollment'?initial:biometric,
+  documentIdentityHash:()=>'3'.repeat(64),extractFirebaseUidFromVendorData:d=>d.vendor_data,relayBaseURL:'https://relay.test',
+  getApiKey:()=>'test-key',privateKey:crypto.generateKeyPairSync('ml-dsa-65').privateKey,workflowID:'biometric-workflow'});
+ const originalFetch=global.fetch;
+ global.fetch=async(url,options)=>{
+  if(url==='https://provider.test/portrait')return new Response('reference-image');
+  assert.equal(url,'https://verification.didit.me/v3/session/');
+  assert.equal(JSON.parse(JSON.parse(options.body).vendor_data).purpose,'device_clear');
+  return Response.json({session_id:'scan',url:'https://verify.didit.me/test'});
+ };
+ const invoke=async(path,body)=>{const r={code:200,data:null,status(c){this.code=c;return this},json(d){this.data=d;return this}};await handlers.get(path)({body},r);return r};
+ const key='AbCdEf0123456789AbCdEf0123456789AbCdEf01234=';
+ try{
+  assert.equal((await invoke('/recovery/device/start',{user_id:'alice',enrollment_session_id:'enrollment',key_id:'x'})).code,503,'a key id is required');
+  const start=await invoke('/recovery/device/start',{user_id:'alice',enrollment_session_id:'enrollment',key_id:key});
+  assert.equal(start.code,200);assert.equal(start.data.session_id,'scan');
+  const input={user_id:'alice',session_id:'scan',enrollment_session_id:'enrollment',key_id:key};
+  assert.equal((await invoke('/recovery/device/clear',input)).code,403,'liveness and face match must pass');
+  biometric={status:'Approved',vendor_data:'alice',liveness:{status:'Approved'},face_match:{status:'Approved'}};
+  assert.equal((await invoke('/recovery/device/clear',{...input,key_id:key.replace('A','B')})).code,428,'the scan clears only the key it started for');
+  assert.equal((await invoke('/recovery/device/clear',{...input,user_id:'mallory'})).code,428);
+  const cleared=await invoke('/recovery/device/clear',input);
+  assert.equal(cleared.code,200);assert.deepEqual(cleared.data,{cleared:true});
+  assert.equal((await invoke('/recovery/device/clear',input)).code,428,'one scan, one clear');
+ }finally{global.fetch=originalFetch;db.close()}
+});
