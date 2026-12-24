@@ -5,13 +5,13 @@ const Database = require("better-sqlite3");
 const { hmacHex, installVoteShareRoutes } = require("./voteShareGrants.cjs");
 const { installParticipationStamp, stampRequestMessage, stampMessage, decodeStamp } = require("./participationStamp.cjs");
 
-const enclave = crypto.generateKeyPairSync("ed25519");
+const enclave = crypto.generateKeyPairSync("ml-dsa-65");
 const ENROLL_SECRET = "5e".repeat(32);
 const COMMITMENT = crypto.createHash("sha256").update(Buffer.from(ENROLL_SECRET, "hex")).digest("hex");
 const POLL = "6f0e0f8a-1111-4222-8333-944445555666";
 const sha = (s) => crypto.createHash("sha256").update(Buffer.from(s, "utf8")).digest("hex");
 const { configureIdentityHash, identityHashOf } = require("./identityHash.cjs");
-configureIdentityHash(enclave.privateKey);
+configureIdentityHash(Buffer.alloc(32, 7));
 const aliceHash = identityHashOf("P:USA:X123", POLL);
 
 function snapshot(voters, votes = voters.map((_, i) => ({ ballot_id: `ballot-${i}`, choices: ["yes"] }))) {

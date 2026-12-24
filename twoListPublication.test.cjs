@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const { deviceMessage, ownerHash, recordsRoot, buildTwoListRelease, signTwoListRelease, admissionFailureCode } = require('./twoListPublication.cjs');
 
 const sha = v => crypto.createHash('sha256').update(v).digest('hex');
-const enclave = crypto.generateKeyPairSync('ed25519');
+const enclave = crypto.generateKeyPairSync('ml-dsa-65');
 const BEACON = sha('block-7');
 const beacons = { 7: BEACON };
 
@@ -17,8 +17,8 @@ function snapshotOf(submissions = [], participants = []) {
 }
 
 function device() {
-  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
-  return { pub: publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex'), priv: privateKey };
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ml-dsa-65');
+  return { pub: require('./pqKey.cjs').rawPublicHex(publicKey), priv: privateKey };
 }
 
 // A participant enrolled for keybox/store/vault, and the envelopes their device makes.

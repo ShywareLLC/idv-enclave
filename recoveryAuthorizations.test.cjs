@@ -2,9 +2,9 @@ const test=require('node:test'),assert=require('node:assert/strict'),crypto=requ
 const {createRecoveryApproval,verifyRecoveryApproval,approvedBiometricDecision}=require('./recoveryAuthorizations.cjs');
 const {buildSeparatedRelease,deviceSigMessage}=require('./separatedPublication.cjs');
 const hash=value=>crypto.createHash('sha256').update(value).digest('hex');
-const identity=crypto.generateKeyPairSync('ed25519'),reconcile=crypto.generateKeyPairSync('ed25519');
-const original=crypto.generateKeyPairSync('ed25519'),replacement=crypto.generateKeyPairSync('ed25519');
-const pub=key=>key.publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('hex');
+const identity=crypto.generateKeyPairSync('ml-dsa-65'),reconcile=crypto.generateKeyPairSync('ml-dsa-65');
+const original=crypto.generateKeyPairSync('ml-dsa-65'),replacement=crypto.generateKeyPairSync('ml-dsa-65');
+const pub=key=>require('./pqKey.cjs').rawPublicHex(key.publicKey);
 const poll={poll_id:'poll',options:['yes','no'],voting_method:'plurality',status:'open',start_time:0,end_time:9999};
 const voterID='b'.repeat(64),beacon='c'.repeat(64),originalOwner=hash('partition-migration-auth:'+pub(original)+':poll');
 function state(ballots){const records=JSON.stringify({contract:'shyvoting-inspection-v1',poll,votes:ballots,voters:[{identity_hash:voterID}]});return{records,records_root:hash('shyvoting-state-v2:poll:poll\0'+records)}}
@@ -42,39 +42,16 @@ test('biometric recovery requires explicit liveness and face-match approval',()=
  assert.equal(Boolean(approvedBiometricDecision({status:'Approved',liveness_checks:[{status:'Approved'}],face_matches:[{status:'Declined'}]})),false);
 });
 
-// The identity approval is hybrid: the enclave's ML-DSA-65 key signs the same
-// digest. A present PQ signature is always checked; from the deadline it is required.
-test('the recovery identity approval carries and checks an ML-DSA-65 signature', () => {
-  const pq = crypto.generateKeyPairSync('ml-dsa-65');
-  const data = { scoping_id: 'p', identity_hash: 'a'.repeat(64), old_submission_id: 'b'.repeat(64), voter_pub_key: 'c'.repeat(64), new_submission_nonce: 'd'.repeat(64), new_choices: ['yes'] };
-  const sign = (a) => ({ ...a, reconciliation_signature: crypto.sign(null, crypto.createHash('sha256').update('shyvoting-reconcile-v1\0' + a.payload).digest(), reconcile.privateKey).toString('base64') });
-  const hybrid = sign(createRecoveryApproval(data, data.old_submission_id, '', identity.privateKey, 100, pq));
-  assert.ok(hybrid.identity_signature_pq);
-  const opts = { pqPublicKey: pq.publicKey };
-  assert.doesNotThrow(() => verifyRecoveryApproval(data, hybrid, identity.publicKey, reconcile.publicKey, 100, opts));
-  // From the deadline the RA's co-signature must be hybrid too (next test); the identity approval alone isn't enough.
-  assert.throws(() => verifyRecoveryApproval(data, hybrid, identity.publicKey, reconcile.publicKey, 100, { ...opts, pqRequired: true }), /reconciliation/);
-  const other = crypto.generateKeyPairSync('ml-dsa-65');
-  assert.throws(() => verifyRecoveryApproval(data, hybrid, identity.publicKey, reconcile.publicKey, 100, { pqPublicKey: other.publicKey }), /post-quantum/);
-  const plain = sign(createRecoveryApproval(data, data.old_submission_id, '', identity.privateKey, 100));
-  assert.equal(plain.identity_signature_pq, undefined);
-  assert.doesNotThrow(() => verifyRecoveryApproval(data, plain, identity.publicKey, reconcile.publicKey, 100, opts), 'before the deadline an Ed25519-only approval still verifies');
-  assert.throws(() => verifyRecoveryApproval(data, plain, identity.publicKey, reconcile.publicKey, 100, { ...opts, pqRequired: true }), /post-quantum/);
-  assert.throws(() => verifyRecoveryApproval(data, { ...hybrid, identity_signature_pq: plain.identity_signature }, identity.publicKey, reconcile.publicKey, 100, opts), /post-quantum/);
-});
-
-// The RA's co-signature is hybrid once its ML-DSA-65 partner is named; from the
-// deadline an RA without a partner can't approve a recovery.
-test('the reconciliation co-signature needs the RA partner once named', () => {
-  const pq = crypto.generateKeyPairSync('ml-dsa-65'), raPq = crypto.generateKeyPairSync('ml-dsa-65');
-  const data = { scoping_id: 'p', identity_hash: 'a'.repeat(64), old_submission_id: 'b'.repeat(64), voter_pub_key: 'c'.repeat(64), new_submission_nonce: 'd'.repeat(64), new_choices: ['yes'] };
-  const a = createRecoveryApproval(data, data.old_submission_id, '', identity.privateKey, 100, pq);
+// Both approvals are one ML-DSA-65 signature each: the enclave's identity
+// approval and the RA's co-signature, neither accepted under the other's key.
+test('the recovery approvals are ML-DSA-65 signatures by the two keys', () => {
+  const data = { scoping_id: 'p', identity_hash: 'a'.repeat(64), old_submission_id: 'b'.repeat(64), voter_pub_key: pub(original), new_submission_nonce: 'd'.repeat(64), new_choices: ['yes'] };
+  const a = createRecoveryApproval(data, data.old_submission_id, '', identity.privateKey, 100);
+  assert.equal(a.identity_signature_pq, undefined);
   const d = crypto.createHash('sha256').update('shyvoting-reconcile-v1\0' + a.payload).digest();
-  a.reconciliation_signature = crypto.sign(null, d, reconcile.privateKey).toString('base64');
-  const opts = { pqPublicKey: pq.publicKey };
-  assert.doesNotThrow(() => verifyRecoveryApproval(data, a, identity.publicKey, reconcile.publicKey, 100, opts));
-  assert.throws(() => verifyRecoveryApproval(data, a, identity.publicKey, reconcile.publicKey, 100, { ...opts, reconcilePqKey: raPq.publicKey }), /reconciliation/);
-  const hybrid = { ...a, reconciliation_signature_pq: crypto.sign(null, d, raPq.privateKey).toString('base64') };
-  assert.doesNotThrow(() => verifyRecoveryApproval(data, hybrid, identity.publicKey, reconcile.publicKey, 100, { ...opts, reconcilePqKey: raPq.publicKey, pqRequired: true }));
-  assert.throws(() => verifyRecoveryApproval(data, hybrid, identity.publicKey, reconcile.publicKey, 100, { ...opts, pqRequired: true }), /reconciliation/, 'from the deadline the RA needs a partner');
+  const approved = { ...a, reconciliation_signature: crypto.sign(null, d, reconcile.privateKey).toString('base64') };
+  assert.doesNotThrow(() => verifyRecoveryApproval(data, approved, identity.publicKey, reconcile.publicKey, 100));
+  assert.throws(() => verifyRecoveryApproval(data, approved, reconcile.publicKey, identity.publicKey, 100), /co-authorization/);
+  const byEnclave = { ...a, reconciliation_signature: crypto.sign(null, d, identity.privateKey).toString('base64') };
+  assert.throws(() => verifyRecoveryApproval(data, byEnclave, identity.publicKey, reconcile.publicKey, 100), /co-authorization/);
 });

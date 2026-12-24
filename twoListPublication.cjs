@@ -13,13 +13,13 @@
 // scope (enrollment and device signatures) = "<tenant>/<core>/<scoping_id>",
 // so an enrollment for one tenant's bucket is worthless for another's.
 const crypto = require('node:crypto');
-const { signPq } = require('./pqKey.cjs');
+const pq = require('./pqKey.cjs');
 
 const DOMAINS = { store: { domain: 'shystore', txType: 8 } };
 const MAX_PAYLOAD_BYTES = 64 * 1024;
 const hex32 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
-const edKey = hex => crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(hex, 'hex')]), format: 'der', type: 'spki' });
+const deviceKey = value => typeof value === 'string' && pq.PUB_HEX.test(value);
 const fail = message => { throw new Error(message); };
 
 // What the device signs: op, nonce, scope and the payload's hash ("" for a withdrawal).
@@ -69,7 +69,7 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
     try {
       const { op, data } = envelope || {};
       if (!['submit', 'replace', 'withdraw'].includes(op) || data?.scoping_id !== scopingID) fail('Unsupported admission envelope');
-      if (!hex32(data.device_pub_key) || !hex32(data.identity_hash)) fail('Invalid enrollment identity or device key');
+      if (!deviceKey(data.device_pub_key) || !hex32(data.identity_hash)) fail('Invalid enrollment identity or device key');
       if (!hex32(data.submission_nonce) || !hex32(data.beacon_block_hash) || beacons[String(data.beacon_block_height)] !== data.beacon_block_hash) fail('Invalid nonce or stale ledger beacon');
       const payloadJSON = op === 'withdraw' ? null : data.payload_json;
       let payload = null;
@@ -79,9 +79,9 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
         if (payload === null || typeof payload !== 'object') fail('Invalid payload');
       }
       const message = deviceMessage(op, data.submission_nonce, scope, payloadJSON);
-      if (!crypto.verify(null, Buffer.from(message), edKey(data.device_pub_key), Buffer.from(data.device_sig || '', 'base64'))) fail('Invalid device signature');
+      if (!pq.verify(pq.publicKeyFromHex(data.device_pub_key), message, data.device_sig)) fail('Invalid device signature');
       const enrollment = crypto.createHash('sha256').update(data.device_pub_key + scope + data.identity_hash).digest();
-      if (!crypto.verify(null, enrollment, authorityPublicKey, Buffer.from(data.idv_attestation_sig || '', 'base64'))) fail('Invalid enrollment authority signature');
+      if (!pq.verify(authorityPublicKey, enrollment, data.idv_attestation_sig)) fail('Invalid enrollment authority signature');
       const id = sha256(Buffer.concat([Buffer.from(data.beacon_block_hash, 'hex'), Buffer.from(data.submission_nonce, 'hex')]));
       const owner = ownerHash(data.device_pub_key, scope);
       if (op === 'submit') {
@@ -112,13 +112,12 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
   };
 }
 
-// pq: the enclave's ML-DSA-65 key (pqKey.cjs); when given, both signatures.
-function signTwoListRelease(core, release, privateKey, pq) {
+// privateKey: the enclave's ML-DSA-65 key (pqKey.cjs), the release authority.
+function signTwoListRelease(core, release, privateKey) {
   const spec = DOMAINS[core] || fail('Unsupported core');
   const data = JSON.stringify(release);
   const message = crypto.createHash('sha256').update(spec.domain + '-separated-release-v1\0').update(data).digest();
-  const signaturePq = signPq(pq, message);
-  return { type: spec.txType, data: release, signature: crypto.sign(null, message, privateKey).toString('base64'), ...(signaturePq ? { signature_pq: signaturePq } : {}) };
+  return { type: spec.txType, data: release, signature: crypto.sign(null, message, privateKey).toString('base64') };
 }
 
 module.exports = { DOMAINS, deviceMessage, ownerHash, recordsRoot, buildTwoListRelease, signTwoListRelease, admissionFailureCode };

@@ -35,7 +35,7 @@ test("memory objects: put, get with metadata, list, idempotent delete", async ()
 
 test("the audit chain written through an adapter verifies from storage alone", async () => {
   const bucket = createObjectStore("memory")("audit");
-  const key = crypto.generateKeyPairSync("ed25519");
+  const key = crypto.generateKeyPairSync("ml-dsa-65");
   const chain = createAuditChain(new Database(":memory:"), {
     privateKey: key.privateKey,
     put: ({ objectName, body, contentType, opcMeta }) => bucket.put(objectName, body, { contentType, metadata: opcMeta }),

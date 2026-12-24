@@ -37,10 +37,6 @@ const Database = require("better-sqlite3");
 const cloud = require("./cloudAdapters.cjs").fromEnv();
 
 const KEY_DIR = "/etc/populist-idv-enclave";
-const PRIV_KEY_PATH = path.join(KEY_DIR, "enclave_ed25519.pem");
-const PUB_KEY_PATH = path.join(KEY_DIR, "enclave_ed25519_pub.pem");
-const POLL_PRIV_KEY_PATH = path.join(KEY_DIR, "enclave_poll_rsa.pem");
-const POLL_PUB_KEY_PATH = path.join(KEY_DIR, "enclave_poll_rsa_pub.pem");
 const DB_PATH = path.join(KEY_DIR, "consumed-sessions.db");
 
 // The default Didit key's secret reference for SECRETS_BACKEND (an OCID on OCI).
@@ -104,71 +100,22 @@ if (!DEVICE_KEY_SHARED_SECRET || !DEVICE_KEY_BUCKET) {
 }
 
 // -- Key material: generated once, on first boot, never transmitted ---------
-function loadOrGenerateKeypair() {
-  if (fs.existsSync(PRIV_KEY_PATH) && fs.existsSync(PUB_KEY_PATH)) {
-    return {
-      privateKey: fs.readFileSync(PRIV_KEY_PATH, "utf8"),
-      publicKey: fs.readFileSync(PUB_KEY_PATH, "utf8")
-    };
-  }
-  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
-  const privPem = privateKey.export({ type: "pkcs8", format: "pem" });
-  const pubPem = publicKey.export({ type: "spki", format: "pem" });
-  fs.mkdirSync(KEY_DIR, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(PRIV_KEY_PATH, privPem, { mode: 0o600 });
-  fs.writeFileSync(PUB_KEY_PATH, pubPem, { mode: 0o644 });
-  console.log("Generated new enclave signing keypair -- this only happens once, ever.");
-  return { privateKey: privPem, publicKey: pubPem };
-}
-
-const { privateKey: PRIVATE_KEY_PEM, publicKey: PUBLIC_KEY_PEM } = loadOrGenerateKeypair();
-const PRIVATE_KEY_OBJ = crypto.createPrivateKey(PRIVATE_KEY_PEM);
-const PUBLIC_KEY_OBJ = crypto.createPublicKey(PUBLIC_KEY_PEM);
-require("./identityHash.cjs").configureIdentityHash(PRIVATE_KEY_OBJ);
-// Raw 32-byte Ed25519 public key, hex-encoded -- this is what gets
-// configured as --didit-pubkey on the Go core's DiditVerifier.
-const PUBLIC_KEY_HEX = PUBLIC_KEY_OBJ.export({ type: "spki", format: "der" })
-  .subarray(-32)
-  .toString("hex");
-// The ML-DSA-65 key of the release authority (pqKey.cjs); null on a Node
-// without ML-DSA, and releases are then Ed25519-only.
-const PQ_KEY = require("./pqKey.cjs").loadOrGenerate(KEY_DIR);
-// Hybrid voter keys (pqKey.cjs): a present ML-DSA-65 signature is always checked;
-// VOTER_PQ_REQUIRED_FROM (unix seconds) makes it required for casts and
-// device updates from then on.
-const VOTER_PQ_OPTIONS = { pqPublicKey: PQ_KEY ? PQ_KEY.publicKey : null,
-  pqRequiredFrom: /^\d+$/.test(process.env.VOTER_PQ_REQUIRED_FROM || "") ? Number(process.env.VOTER_PQ_REQUIRED_FROM) : null };
-
-// -- Poll-creation signing key: separate RSA-2048 keypair, same
-// generated-once-never-exported pattern as the Ed25519 key above. Separate
-// key (not reused) so a compromise of one signing purpose doesn't also
-// compromise the other, and so each key's exposure is scoped to exactly one
-// capability. This is what gets configured as --operator-pubkey-pem-file on
-// the Go core's shyvoting-abci.
-function loadOrGenerateRSAKeypair() {
-  if (fs.existsSync(POLL_PRIV_KEY_PATH) && fs.existsSync(POLL_PUB_KEY_PATH)) {
-    return {
-      privateKey: fs.readFileSync(POLL_PRIV_KEY_PATH, "utf8"),
-      publicKey: fs.readFileSync(POLL_PUB_KEY_PATH, "utf8")
-    };
-  }
-  const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
-  const privPem = privateKey.export({ type: "pkcs8", format: "pem" });
-  const pubPem = publicKey.export({ type: "spki", format: "pem" });
-  fs.mkdirSync(KEY_DIR, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(POLL_PRIV_KEY_PATH, privPem, { mode: 0o600 });
-  fs.writeFileSync(POLL_PUB_KEY_PATH, pubPem, { mode: 0o644 });
-  console.log("Generated new poll-creation signing keypair -- this only happens once, ever.");
-  return { privateKey: privPem, publicKey: pubPem };
-}
-
-const { privateKey: POLL_PRIVATE_KEY_PEM, publicKey: POLL_PUBLIC_KEY_PEM } = loadOrGenerateRSAKeypair();
-const POLL_PRIVATE_KEY_OBJ = crypto.createPrivateKey(POLL_PRIVATE_KEY_PEM);
-// The poll operator key's ML-DSA-65 partner (its own key, not the release
-// authority's): every /sign-poll-* answer also carries signature_pq over the
-// same message, which the chain requires from --operator-pq-from-height.
-const POLL_PQ_KEY = require("./pqKey.cjs").loadOrGenerate(KEY_DIR, console.log, "poll_mldsa65.pem");
-const pollSignaturePq = (message) => require("./pqKey.cjs").signPq(POLL_PQ_KEY, Buffer.from(message, "utf8"));
+// Every signature is ML-DSA-65 (FIPS 204; pqKey.cjs), one key per role:
+//   enclave_mldsa65.pem  attestations (idv_attestation_sig), releases, recovery
+//                        approvals, eligibility co-signatures, audit heads,
+//                        stamps: what core takes as the identity / release
+//                        authority key (--idv-pubkey, issuer_pubkey_hex).
+//   poll_mldsa65.pem     the poll operator (--operator-pubkey), kept apart so
+//                        each key's exposure is scoped to one capability.
+// The root seed is HKDF input only (identity hashes, OHTTP keys); it signs nothing.
+const pqKey = require("./pqKey.cjs");
+const SIGNING_KEY = pqKey.loadOrGenerate(KEY_DIR);
+const PRIVATE_KEY_OBJ = SIGNING_KEY.privateKey;
+const PUBLIC_KEY_OBJ = SIGNING_KEY.publicKey;
+const PUBLIC_KEY_HEX = SIGNING_KEY.publicKeyHex;
+const ROOT_SEED = pqKey.rootSeed(KEY_DIR);
+require("./identityHash.cjs").configureIdentityHash(ROOT_SEED);
+const POLL_KEY = pqKey.loadOrGenerate(KEY_DIR, console.log, "poll_mldsa65.pem");
 
 // -- Local one-time-use tracking (defense-in-depth only) --------------------
 // The AUTHORITATIVE enforcement against session replay belongs on-chain
@@ -370,14 +317,13 @@ app.get("/health", (_req, res) => {
 // Returns the enclave's own public key -- this is what an operator pins as
 // --didit-pubkey. Not secret; this is meant to be published/verifiable.
 app.get("/pubkey", (_req, res) => {
-  res.json({ publicKeyHex: PUBLIC_KEY_HEX, publicKeyPem: PUBLIC_KEY_PEM, ...(PQ_KEY ? { releasePqPublicKeyHex: PQ_KEY.publicKeyHex } : {}) });
+  res.json({ algorithm: "ML-DSA-65", publicKeyHex: PUBLIC_KEY_HEX });
 });
 
-// Returns the poll-creation signing key's public key -- this is what an
-// operator configures as --operator-pubkey-pem-file on shyvoting-abci. Not
-// secret, same reasoning as /pubkey above.
+// Returns the poll operator key's public key -- what an operator configures
+// as --operator-pubkey on shyvoting-abci. Not secret, as /pubkey above.
 app.get("/poll-pubkey", (_req, res) => {
-  res.json({ publicKeyPem: POLL_PUBLIC_KEY_PEM, ...(POLL_PQ_KEY ? { publicKeyPqHex: POLL_PQ_KEY.publicKeyHex } : {}) });
+  res.json({ algorithm: "ML-DSA-65", publicKeyHex: POLL_KEY.publicKeyHex });
 });
 
 // The verifier supplies a fresh challenge. REPORT_DATA binds that challenge,
@@ -549,7 +495,7 @@ app.post("/recovery/release", async (req, res) => {
 //
 // Message format must exactly match the Go core's pollCreateMessage
 // (ShywareLLC/core domain/state/polls.go): pollId:question:options
-// (comma-joined):method:startTime:endTime -- signed via RSA-PSS/SHA-256,
+// (comma-joined):method:startTime:endTime -- signed with the poll key (ML-DSA-65),
 // matching domain/state's verifyOperatorSignature.
 app.post("/sign-poll-create", async (req, res) => {
   const timestamp = new Date().toISOString();
@@ -577,19 +523,10 @@ app.post("/sign-poll-create", async (req, res) => {
 
   try {
     const message = `${poll_id}:${question}:${options.join(",")}:${voting_method}:${start_time}:${end_time}`;
-    // Pass the raw message + explicit "sha256" algorithm (not a pre-hashed
-    // digest with a null algorithm) so Node hashes internally and uses
-    // SHA-256 for the PSS MGF1 function too -- verified cross-language
-    // against Go's rsa.VerifyPSS(pub, crypto.SHA256, ...) before deploying,
-    // see task notes; the null-algorithm/pre-hashed-digest form is ambiguous
-    // about which hash PSS's MGF1 should use and is not what was tested.
-    const signature = crypto.sign("sha256", Buffer.from(message, "utf8"), {
-      key: POLL_PRIVATE_KEY_OBJ,
-      padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
-      saltLength: crypto.constants.RSA_PSS_SALTLEN_DIGEST
-    });
+    // ML-DSA-65 over the message itself (core pollrules.VerifyOperatorSignature).
+    const signature = crypto.sign(null, Buffer.from(message, "utf8"), POLL_KEY.privateKey);
     await logPollCreateRequest({ timestamp, caller, poll_id, question, outcome: "signed", httpStatus: 200 });
-    res.json({ signature: signature.toString("base64"), ...(POLL_PQ_KEY ? { signature_pq: pollSignaturePq(message) } : {}) });
+    res.json({ signature: signature.toString("base64") });
   } catch (err) {
     console.error("sign-poll-create error:", err.message);
     await logPollCreateRequest({
@@ -631,13 +568,9 @@ function pollLifecycleRoute(action, message) {
     const msg = typeof body.poll_id === "string" && body.poll_id ? message(body) : null;
     if (!msg) return res.status(400).json({ error: "poll_id is required (and end_time, 0 or later, to reopen; round, if given, a whole number)" });
     try {
-      const signature = crypto.sign("sha256", Buffer.from(msg, "utf8"), {
-        key: POLL_PRIVATE_KEY_OBJ,
-        padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
-        saltLength: crypto.constants.RSA_PSS_SALTLEN_DIGEST
-      });
+      const signature = crypto.sign(null, Buffer.from(msg, "utf8"), POLL_KEY.privateKey);
       await logPollCreateRequest({ timestamp, caller, poll_id: body.poll_id, action, outcome: "signed", httpStatus: 200 });
-      res.json({ signature: signature.toString("base64"), ...(POLL_PQ_KEY ? { signature_pq: pollSignaturePq(msg) } : {}) });
+      res.json({ signature: signature.toString("base64") });
     } catch (err) {
       console.error(`sign-poll-${action} error:`, err.message);
       res.status(500).json({ error: "internal error" });
@@ -817,7 +750,6 @@ app.post("/voter-reveal/identity", async (req, res) => {
 require("./voteShareGrants.cjs").installVoteShareRoutes(app, {
   db,
   privateKey: PRIVATE_KEY_OBJ,
-  pqKey: PQ_KEY,
   documentKeyOf(decision) {
     const idv = decision.id_verification || {};
     if (!idv.document_number) return null;
@@ -927,14 +859,13 @@ app.post("/verification/attest", async (req, res) => {
 
 // Paired envelopes are checked here privately; only independently sorted lists
 // and the admission authority signature are returned for ledger publication.
-// Thumbprint's RA's ML-DSA-65 partner (optional): named, its signature is required.
-const reconciliationPqPublicKey = process.env.RECONCILIATION_PQ_PUBLIC_KEY_HEX ? require("./pqKey.cjs").publicKeyFromHex(process.env.RECONCILIATION_PQ_PUBLIC_KEY_HEX.toLowerCase()) : null;
-const reconciliationPublicKey = process.env.RECONCILIATION_PUBLIC_KEY_HEX ? crypto.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),Buffer.from(process.env.RECONCILIATION_PUBLIC_KEY_HEX,"hex")]),type:"spki",format:"der"}) : null;
+// Thumbprint's RA key (ML-DSA-65, hex), which co-signs recovery updates.
+const reconciliationPublicKey = process.env.RECONCILIATION_PUBLIC_KEY_HEX ? pqKey.publicKeyFromHex(process.env.RECONCILIATION_PUBLIC_KEY_HEX.trim().toLowerCase(), "RECONCILIATION_PUBLIC_KEY_HEX") : null;
 require('./voteRecovery.cjs').installVoteRecovery({app, db,
  authorize: req => Boolean(PUBLICATION_ADMISSION_SECRET) && timingSafeEqual((req.get('authorization') || '').replace(/^Bearer /,''), PUBLICATION_ADMISSION_SECRET),
  checkDiditSession, documentIdentityHash, extractFirebaseUidFromVendorData,
  relayBaseURL: RELAY_BASE_URL,
- getApiKey: () => diditApiKey, privateKey: PRIVATE_KEY_OBJ, pqKey: PQ_KEY, workflowID: process.env.RECOVERY_BIOMETRIC_WORKFLOW_ID,
+ getApiKey: () => diditApiKey, privateKey: PRIVATE_KEY_OBJ, workflowID: process.env.RECOVERY_BIOMETRIC_WORKFLOW_ID,
 });
 
 app.post("/publication/admit", async (req, res) => {
@@ -959,8 +890,8 @@ app.post("/publication/admit", async (req, res) => {
     // buildSeparatedRelease; Didit is not re-asked by session id, which no
     // longer travels with ballots.
     const { buildSeparatedRelease, signSeparatedRelease } = require("./separatedPublication.cjs");
-    const release = buildSeparatedRelease(snapshot, submissions, crypto.createPublicKey(PUBLIC_KEY_PEM), await beaconResponse.json(), Math.floor(Date.now()/1000), reconciliationPublicKey, db.prepare("SELECT identity_hash,voter_pub_key,owner_hash FROM recovered_vote_devices WHERE poll_id=?").all(poll_id), { ...VOTER_PQ_OPTIONS, reconcilePqKey: reconciliationPqPublicKey, ...(await eligibilityOptions(poll_id)) });
-    return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ, PQ_KEY));
+    const release = buildSeparatedRelease(snapshot, submissions, PUBLIC_KEY_OBJ, await beaconResponse.json(), Math.floor(Date.now()/1000), reconciliationPublicKey, db.prepare("SELECT identity_hash,voter_pub_key,owner_hash FROM recovered_vote_devices WHERE poll_id=?").all(poll_id), { ...(await eligibilityOptions(poll_id)) });
+    return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ));
   } catch (error) {
     if (Number.isInteger(error.submissionIndex)) {
       const code = require("./separatedPublication.cjs").admissionFailureCode(error);
@@ -972,7 +903,7 @@ app.post("/publication/admit", async (req, res) => {
 });
 
 // -- The delete-only eligibility authority (eligibility.cjs) -----------------
-// Thumbprint's operator delegates one Ed25519 key; the validator registers the
+// Thumbprint's operator delegates one ML-DSA-65 key; the validator registers the
 // same key. Requests are self-authenticating (the authority's signature), and
 // come straight from the authority's tool: its naming of a participant (a
 // document key, or a Didit session) never passes through the relay. Nothing
@@ -981,9 +912,9 @@ const eligibility = require("./eligibility.cjs");
 const ELIGIBILITY_KEY = (() => {
   const hex = String(process.env.ELIGIBILITY_AUTHORITY_PUBKEY_HEX || "").toLowerCase();
   if (!hex) return null;
-  if (!/^[0-9a-f]{64}$/.test(hex)) { console.error("ELIGIBILITY_AUTHORITY_PUBKEY_HEX is not an Ed25519 key; ignored"); return null; }
-  const key = eligibility.ed25519Key(hex);
-  if (key.export({ format: "der", type: "spki" }).equals(crypto.createPublicKey(PUBLIC_KEY_PEM).export({ format: "der", type: "spki" }))) {
+  if (!pqKey.PUB_HEX.test(hex)) { console.error("ELIGIBILITY_AUTHORITY_PUBKEY_HEX is not an ML-DSA-65 key; ignored"); return null; }
+  const key = eligibility.authorityKey(hex);
+  if (pqKey.sameKey(key, PUBLIC_KEY_OBJ) || pqKey.sameKey(key, POLL_KEY.publicKey)) {
     console.error("The eligibility authority's key must not be this enclave's; ignored"); return null;
   }
   if (hex === String(process.env.RECONCILIATION_PUBLIC_KEY_HEX || "").toLowerCase()) {
@@ -1050,7 +981,7 @@ app.post("/eligibility/action", async (req, res) => {
         return res.status(400).json({ error: "Name the participant by document or by verification session" });
       }
     }
-    const transaction = eligibility.buildActionTx(body, identityHash, verified.request, PRIVATE_KEY_OBJ, (m) => require("./pqKey.cjs").signPq(PQ_KEY, m));
+    const transaction = eligibility.buildActionTx(body, identityHash, verified.request, PRIVATE_KEY_OBJ);
     try {
       await auditChain.append(`eligibility-actions/${new Date().toISOString()}-${verified.id}.json`, JSON.stringify({ poll_id: body.poll_id, action_id: verified.id, action_type: body.action_type, timestamp: new Date().toISOString() }));
     } catch (err) { console.error("eligibility audit log error:", err.message); }
@@ -1069,15 +1000,15 @@ app.post("/eligibility/flush", async (req, res) => {
   const { poll_id, issued_at, authority_sig } = req.body || {};
   const now = Math.floor(Date.now() / 1000);
   if (typeof poll_id !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(poll_id) || !Number.isSafeInteger(issued_at) || Math.abs(now - issued_at) > 300 ||
-    !crypto.verify(null, eligibility.flushMessage(poll_id, issued_at), ELIGIBILITY_KEY, Buffer.from(String(authority_sig || ""), "base64"))) {
+    !pqKey.verify(ELIGIBILITY_KEY, eligibility.flushMessage(poll_id, issued_at), authority_sig)) {
     return res.status(403).json({ error: "Invalid eligibility authority signature" });
   }
   try {
     const base = RELAY_BASE_URL.replace(/\/$/, "");
     const [snapshot, beacons, options] = await Promise.all([relayInspection(poll_id), (await fetch(base + "/beacons", { signal: AbortSignal.timeout(10000) })).json(), eligibilityOptions(poll_id)]);
     const { buildSeparatedRelease, signSeparatedRelease } = require("./separatedPublication.cjs");
-    const release = buildSeparatedRelease(snapshot, [], crypto.createPublicKey(PUBLIC_KEY_PEM), beacons, now, reconciliationPublicKey, [], { ...VOTER_PQ_OPTIONS, ...options, removalOnly: true });
-    return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ, PQ_KEY));
+    const release = buildSeparatedRelease(snapshot, [], PUBLIC_KEY_OBJ, beacons, now, reconciliationPublicKey, [], { ...options, removalOnly: true });
+    return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ));
   } catch (error) {
     if (error.message === "Nothing to remove") return res.status(409).json({ error: "Nothing to remove" });
     return res.status(503).json({ error: "Eligibility flush unavailable" });
@@ -1130,9 +1061,9 @@ async function admitTwoList(req, res) {
   if (!rpc || !TENANT_ID.test(String(tenant)) || !DOMAINS[core] || typeof scoping_id !== "string" || !scoping_id || !Array.isArray(submissions)) return res.status(400).json({ error: "Invalid admission request" });
   try {
     const [snapshot, beacons] = await Promise.all([ledgerQuery(rpc, `/${tenant}/${core}/records/${scoping_id}`), ledgerBeacons(rpc)]);
-    const release = buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPublicKey: crypto.createPublicKey(PUBLIC_KEY_PEM), beacons });
+    const release = buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPublicKey: PUBLIC_KEY_OBJ, beacons });
     if (release.scoping_id !== scoping_id) return res.status(403).json({ error: "Scope mismatch" });
-    return res.json(signTwoListRelease(core, release, PRIVATE_KEY_OBJ, PQ_KEY));
+    return res.json(signTwoListRelease(core, release, PRIVATE_KEY_OBJ));
   } catch (error) {
     if (Number.isInteger(error.submissionIndex)) {
       const code = admissionFailureCode(error);
@@ -1158,8 +1089,8 @@ async function admitTenantVoting(req, res) {
     const poll = JSON.parse(snapshot.records).poll;
     if (poll?.poll_id !== scoping_id) return res.status(403).json({ error: "Poll scope mismatch" });
     const raKey = tenantReconcileKey(manifest);
-    const release = buildSeparatedRelease(snapshot, submissions, crypto.createPublicKey(PUBLIC_KEY_PEM), beacons, Math.floor(Date.now() / 1000), raKey, [], { enrollmentScope: `${tenant}/voting/${scoping_id}`, ...VOTER_PQ_OPTIONS, reconcilePqKey: tenantReconcilePqKey(manifest) });
-    return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ, PQ_KEY));
+    const release = buildSeparatedRelease(snapshot, submissions, PUBLIC_KEY_OBJ, beacons, Math.floor(Date.now() / 1000), raKey, [], { enrollmentScope: `${tenant}/voting/${scoping_id}` });
+    return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ));
   } catch (error) {
     if (Number.isInteger(error.submissionIndex)) {
       const code = admissionFailureCode(error);
@@ -1173,18 +1104,11 @@ async function admitTenantVoting(req, res) {
 // The tenant RA's co-signing key. It must not be one of the tenant's authority
 // keys (Claim 56: the RA holds no canonical write authority), so a manifest
 // that names the same key for both gets no recovery at all.
-// The RA's ML-DSA-65 partner, or null (manifest deployment.reconcile_authority.public_key_pq_hex).
-function tenantReconcilePqKey(manifest) {
-  const hex = String(manifest?.deployment?.reconcile_authority?.public_key_pq_hex || "").toLowerCase();
-  if (!hex) return null;
-  try { return require("./pqKey.cjs").publicKeyFromHex(hex); } catch { return null; }
-}
-
 function tenantReconcileKey(manifest) {
   const hex = String(manifest?.deployment?.reconcile_authority?.public_key_hex || "").toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(hex)) return null;
+  if (!pqKey.PUB_HEX.test(hex)) return null;
   if ((manifest?.governance?.authority_keys || []).some((k) => String(k).toLowerCase() === hex)) return null;
-  return crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(hex, "hex")]), format: "der", type: "spki" });
+  return pqKey.publicKeyFromHex(hex);
 }
 
 // POST /enroll/wallet {ledger, scope, device_pub_key, wallet_address, wallet_sig, issued_at}:
@@ -1238,7 +1162,7 @@ function identusProviderFor(ledger) {
 // A poll must exist in that tenant on the ledger.
 async function identusScope(body) {
   const { ledger, scope, voter_pub_key } = body || {};
-  if (typeof scope !== "string" || scope.length > 160 || typeof voter_pub_key !== "string" || !/^[0-9a-f]{64}$/.test(voter_pub_key)) return { error: "Invalid request", status: 400 };
+  if (typeof scope !== "string" || scope.length > 160 || typeof voter_pub_key !== "string" || !pqKey.PUB_HEX.test(voter_pub_key)) return { error: "Invalid request", status: 400 };
   const [tenant, core, id, extra] = scope.split("/");
   if (extra !== undefined || !TENANT_ID.test(tenant || "") || !id || !/^[A-Za-z0-9._:-]{1,128}$/.test(id) || !TWO_LIST_LEDGERS[ledger]) return { error: "Invalid ledger scope", status: 400 };
   let manifest;
@@ -1276,8 +1200,7 @@ app.post("/identus/attest", async (req, res) => {
   const timestamp = new Date().toISOString();
   const s = await identusScope(req.body);
   if (s.error) return res.status(s.status).json({ error: s.error, ...(s.code ? { code: s.code } : {}) });
-  const { scope, voter_pub_key, voter_pub_key_pq, presentation_id } = req.body;
-  if (voter_pub_key_pq !== undefined && !require("./pqKey.cjs").PQ_PUB_HEX.test(voter_pub_key_pq)) return res.status(400).json({ error: "voter_pub_key_pq must be a 1952-byte ML-DSA-65 key in hex" });
+  const { scope, voter_pub_key, presentation_id } = req.body;
   if (typeof presentation_id !== "string" || !/^[0-9a-f-]{36}$/.test(presentation_id)) return res.status(400).json({ error: "presentation_id is required" });
   const { tenantDevice, credentialIsTheirs } = require("./identusAdmission.cjs");
   // The device: Didit-enrolled under this tenant's Didit application.
@@ -1315,7 +1238,7 @@ app.post("/identus/attest", async (req, res) => {
   let grant = null;
   if (s.core === "voting" && (s.manifest?.governance?.authority_keys || []).length) {
     try {
-      grant = grantFor(req.body.grant, { tenant: s.tenant, scope, authorityKeys: s.manifest.governance.authority_keys, authorityKeysPq: s.manifest.governance.authority_keys_pq || [], weighted: s.poll?.weighted === true });
+      grant = grantFor(req.body.grant, { tenant: s.tenant, scope, authorityKeys: s.manifest.governance.authority_keys, weighted: s.poll?.weighted === true });
     } catch (e) {
       await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: "grant_refused", httpStatus: 403 });
       return res.status(403).json({ error: e.message, code: "grant_refused" });
@@ -1330,10 +1253,8 @@ app.post("/identus/attest", async (req, res) => {
   const digest = require("./separatedPublication.cjs").enrollmentMessage(voter_pub_key, s.signedScope, identityHash, weight);
   const signature = crypto.sign(null, digest, PRIVATE_KEY_OBJ);
   // As for /attest: the record says a key was signed for this tenant's scope, not whose.
-  // A hybrid pair's ML-DSA-65 key is bound as on /attest (the device MACed its hash).
-  const pqSig = require("./pqKey.cjs").attestVoterPq(PQ_KEY, { voterPubKey: voter_pub_key, voterPubKeyPq: voter_pub_key_pq, scope: s.signedScope, identityHash, weight });
   await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: "signed", httpStatus: 200 });
-  return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, signed_scope: s.signedScope, ...(weight === undefined ? {} : { weight }), ...(pqSig ? { idv_attestation_sig_pq: pqSig } : {}) });
+  return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, signed_scope: s.signedScope, ...(weight === undefined ? {} : { weight }) });
 });
 
 // POST /recovery/tenant/authorize -- a tenant poll's recovery update, after an
@@ -1367,7 +1288,7 @@ app.post("/recovery/tenant/authorize", async (req, res) => {
     if (!records.voters.some((v) => v.identity_hash === data.identity_hash)) return res.status(404).json({ error: "No active ballot exists for this participant", code: "no_ballot" });
     if (!records.votes.some((v) => v.ballot_id === data.old_submission_id)) return res.status(409).json({ error: "Recovery target changed; retry", code: "target_changed" });
     const { createRecoveryApproval } = require("./recoveryAuthorizations.cjs");
-    return res.json(createRecoveryApproval(data, data.old_submission_id, "", PRIVATE_KEY_OBJ, undefined, PQ_KEY));
+    return res.json(createRecoveryApproval(data, data.old_submission_id, "", PRIVATE_KEY_OBJ));
   } catch (e) {
     return res.status(e.notFound ? 404 : 503).json({ error: "Recovery lookup unavailable" });
   }
@@ -1397,7 +1318,7 @@ app.post("/enroll/wallet", async (req, res) => {
       const { grantFor } = require("./tenantGrants.cjs");
       let grant;
       try {
-        grant = grantFor(req.body.grant, { tenant, scope, authorityKeys, authorityKeysPq: manifest?.governance?.authority_keys_pq || [], weighted: poll?.weighted === true });
+        grant = grantFor(req.body.grant, { tenant, scope, authorityKeys, weighted: poll?.weighted === true });
       } catch (e) {
         return res.status(403).json({ error: e.message, code: "grant_refused" });
       }
@@ -1409,7 +1330,7 @@ app.post("/enroll/wallet", async (req, res) => {
     }
   }
   try {
-    return res.json(wallet.enrollWallet(req.body, PRIVATE_KEY_OBJ, undefined, { weight, pqKey: PQ_KEY }));
+    return res.json(wallet.enrollWallet(req.body, PRIVATE_KEY_OBJ, undefined, { weight }));
   } catch (error) {
     return res.status(403).json({ error: error.message });
   }
@@ -1499,7 +1420,7 @@ async function start() {
   console.log(`Didit API keys loaded from the secret store (never logged): default + ${diditKeys.tenants().length} consumer(s): ${diditKeys.tenants().join(", ") || "none"}`);
 
   const ohttp = require("./ohttp.cjs");
-  const ohttpKeys = await ohttp.deriveGatewayKeys(PRIVATE_KEY_OBJ);
+  const ohttpKeys = await ohttp.deriveGatewayKeys(ROOT_SEED);
   ohttp.installOhttpGateway(app, { keys: ohttpKeys, innerPort: OHTTP_INNER_PORT, express });
   require("http").createServer(app).listen(OHTTP_INNER_PORT, "127.0.0.1");
   for (const key of ohttpKeys) console.log(`Oblivious HTTP key config ${key.suite.name} ${key.config.toString("hex")}`);

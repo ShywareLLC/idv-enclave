@@ -5,9 +5,9 @@ const {createRecoveryApproval}=require('./recoveryAuthorizations.cjs');
 const {buildSeparatedRelease,deviceSigMessage,enrollmentMessage}=require('./separatedPublication.cjs');
 const {signGrant,grantFor}=require('./tenantGrants.cjs');
 const hash=v=>crypto.createHash('sha256').update(v).digest('hex');
-const pub=k=>k.publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('hex');
-const enclave=crypto.generateKeyPairSync('ed25519'),ra=crypto.generateKeyPairSync('ed25519'),authority=crypto.generateKeyPairSync('ed25519');
-const first=crypto.generateKeyPairSync('ed25519'),second=crypto.generateKeyPairSync('ed25519');
+const pub=k=>require('./pqKey.cjs').rawPublicHex(k.publicKey);
+const enclave=crypto.generateKeyPairSync('ml-dsa-65'),ra=crypto.generateKeyPairSync('ml-dsa-65'),authority=crypto.generateKeyPairSync('ml-dsa-65');
+const first=crypto.generateKeyPairSync('ml-dsa-65'),second=crypto.generateKeyPairSync('ml-dsa-65');
 const voter='b'.repeat(64),beacon='c'.repeat(64),scope='bigglom/voting/p1';
 const poll=(weighted)=>({poll_id:'p1',options:['yes','no'],voting_method:'plurality',status:'open',start_time:0,end_time:9999,...(weighted?{weighted:true}:{})});
 function state(p,votes,voters){const records=JSON.stringify({contract:'shyvoting-inspection-v1',poll:p,votes,voters});return{records,records_root:hash('shyvoting-state-v2:poll:p1\0'+records)}}

@@ -4,7 +4,7 @@ const crypto = require("node:crypto");
 const Database = require("better-sqlite3");
 const { createAuditChain, recomputeHead, headMessage } = require("./auditChain.cjs");
 
-const key = crypto.generateKeyPairSync("ed25519");
+const key = crypto.generateKeyPairSync("ml-dsa-65");
 
 test("the bucket's records reproduce the signed head, and any edit or deletion doesn't", async () => {
   const bucket = new Map();

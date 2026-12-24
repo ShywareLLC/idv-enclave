@@ -11,9 +11,10 @@
 // serves it through the ordinary routes on a loopback-only listener, and
 // seals the response with a key only that request's sender can derive.
 //
-// The HPKE keys are derived from the service's Ed25519 signing key (RFC 9180
-// DeriveKeyPair over an HKDF of its seed), so they live exactly where that
-// key does, need no second secret, and change only when the signing key does.
+// The HPKE keys are derived from the service's 32-byte root seed (RFC 9180
+// DeriveKeyPair over an HKDF of it; pqKey.cjs rootSeed, formerly the seed of
+// its Ed25519 signing key), so they need no second secret and the key
+// configuration clients pin is unchanged.
 //
 // Two key configurations, served in preference order (RFC 9540):
 //   key 2: X-Wing (MLKEM768-X25519, KEM 0x647a), HKDF-SHA256, AES-256-GCM.
@@ -156,12 +157,12 @@ function parseKeyConfig(config) {
 }
 
 /**
- * The gateway keys, derived from the Ed25519 signing key (a KeyObject):
+ * The gateway keys, derived from the 32-byte root seed:
  * for each suite, DeriveKeyPair(HKDF-SHA256(seed, salt "populist-idv-ohttp",
  * info "<suite>")). Returned in preference order, X-Wing first.
  */
-async function deriveGatewayKeys(signingKey) {
-  const seed = signingKey.export({type: "pkcs8", format: "der"}).subarray(-32);
+async function deriveGatewayKeys(seed) {
+  if (!Buffer.isBuffer(seed) || seed.length !== 32) throw new Error("OHTTP: a 32-byte root seed is required");
   const keys = [];
   for (const suite of [SUITES.xwing, SUITES.x25519]) {
     const ikm = crypto.hkdfSync("sha256", seed, "populist-idv-ohttp", suite.deriveInfo, 32);   // an ArrayBuffer

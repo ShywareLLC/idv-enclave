@@ -56,7 +56,8 @@ per the docs page above.
   caller assertion, not measured-boot proof that Node executed only that file.
 - `GET /pubkey`, `GET /poll-pubkey`, `GET /health` — public, unauthenticated;
   the two pubkey endpoints are meant to be published and pinned by consumers
-  (`--didit-pubkey` / `--operator-pubkey-pem-file` on the Go core validator).
+  (`--didit-pubkey` / `--operator-pubkey` on the Go core validator); both are
+  raw ML-DSA-65 public keys in hex (`publicKeyHex`).
 - `POST /register-device`, `GET /device-key/{keyId}`, `DELETE /device-key/{keyId}`
   — durable storage for Apple App Attest device keys, backed by its own OCI
   Object Storage bucket (deliberately separate from the audit-log bucket:

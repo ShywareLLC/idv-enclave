@@ -1,27 +1,29 @@
-// pqKey.cjs -- the enclave's post-quantum signing key: ML-DSA-65 (FIPS 204),
-// generated once on first boot, never transmitted, kept next to the Ed25519
-// key. It signs the same release messages as the Ed25519 key (a hybrid
-// signature: the chain requires both signatures once configured; core
-// protocol/pqsig). Needs Node 24+ (OpenSSL 3.5); on an older runtime this
-// returns null and releases stay Ed25519-only.
+// pqKey.cjs -- the enclave's signing keys: ML-DSA-65 (FIPS 204), the only
+// signature scheme Shyware uses (core protocol/pqsig). One key per role,
+// generated once on first boot and never transmitted: enclave_mldsa65.pem
+// signs attestations, releases, recovery approvals, audit heads and stamps;
+// poll_mldsa65.pem is the poll operator's. Needs Node 24+ (OpenSSL 3.5).
+//
+// The root seed (rootSeed) is a separate 32-byte secret, used only as HKDF
+// input (identity_hash keys, OHTTP gateway keys), never to sign. An enclave
+// set up before 2026-12-24 keeps its seed in enclave_ed25519.pem (the seed
+// of the Ed25519 key it once signed with; that key signs nothing now and its
+// public key is no longer published), so identity hashes and the OHTTP key
+// configuration clients pin are unchanged.
 "use strict";
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 
-function supported() {
-  try { crypto.generateKeyPairSync("ml-dsa-65"); return true; } catch { return false; }
-}
+const PUB_HEX = /^[0-9a-f]{3904}$/; // 1952 bytes
+const SIGNATURE_BYTES = 3309;
 
-/** Raw (FIPS 204) public key bytes, hex: what core's --release-authority-pq-pubkey-file holds. */
+/** Raw (FIPS 204) public key bytes, hex: what core's key flags and manifests hold. */
 function rawPublicHex(publicKey) {
   return Buffer.from(publicKey.export({ format: "jwk" }).pub, "base64url").toString("hex");
 }
 
-// file: one key per role. enclave_mldsa65.pem is the release authority's;
-// poll_mldsa65.pem is the poll operator's partner to its RSA key.
 function loadOrGenerate(keyDir, log = console.log, file = "enclave_mldsa65.pem") {
-  if (!supported()) { log("ML-DSA-65 unavailable on this Node runtime: releases stay Ed25519-only."); return null; }
   const priv = path.join(keyDir, file);
   let privateKey;
   if (fs.existsSync(priv)) privateKey = crypto.createPrivateKey(fs.readFileSync(priv, "utf8"));
@@ -31,46 +33,45 @@ function loadOrGenerate(keyDir, log = console.log, file = "enclave_mldsa65.pem")
     fs.writeFileSync(priv, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
     log(`Generated the enclave's ML-DSA-65 key ${file} -- this only happens once, ever.`);
   }
+  if (privateKey.asymmetricKeyType !== "ml-dsa-65") throw new Error(`${file} is not an ML-DSA-65 key`);
   const publicKey = crypto.createPublicKey(privateKey);
   return { privateKey, publicKey, publicKeyHex: rawPublicHex(publicKey) };
 }
 
-/** The ML-DSA-65 signature over `message`, base64 (Go []byte JSON), or undefined without a key. */
-function signPq(pq, message) {
-  return pq ? crypto.sign(null, message, pq.privateKey).toString("base64") : undefined;
+/** The 32-byte root seed for HKDF derivations (see the header). */
+function rootSeed(keyDir, log = console.log) {
+  const legacy = path.join(keyDir, "enclave_ed25519.pem");
+  if (fs.existsSync(legacy)) return crypto.createPrivateKey(fs.readFileSync(legacy, "utf8")).export({ format: "der", type: "pkcs8" }).subarray(-32);
+  const file = path.join(keyDir, "enclave_root_seed.hex");
+  if (fs.existsSync(file)) {
+    const seed = Buffer.from(fs.readFileSync(file, "utf8").trim(), "hex");
+    if (seed.length !== 32) throw new Error("enclave_root_seed.hex must hold 32 bytes in hex");
+    return seed;
+  }
+  const seed = crypto.randomBytes(32);
+  fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, seed.toString("hex") + "\n", { mode: 0o600, flag: "wx" });
+  log("Generated the enclave's root seed -- this only happens once, ever.");
+  return seed;
 }
 
-// ---- hybrid voter keys ------------------------------------------------
-// A per-poll voter key may be hybrid: Ed25519 (voter_pub_key) plus an
-// ML-DSA-65 key (voter_pub_key_pq, raw FIPS 204 bytes, hex) from its own
-// random seed -- never derived from the Ed25519 key, which a quantum
-// adversary holding the Ed25519 public key could recover. The enclave binds
-// both keys with its ML-DSA-65 key (idv_attestation_sig_pq); admission then
-// checks the voter's ML-DSA-65 signature next to the Ed25519 one.
-
-const PQ_PUB_HEX = /^[0-9a-f]{3904}$/; // 1952 bytes
-
-function publicKeyFromHex(hex) {
-  if (!PQ_PUB_HEX.test(hex || "")) throw new Error("voter_pub_key_pq must be a 1952-byte ML-DSA-65 key in hex");
+/** An ML-DSA-65 public key from its raw hex form; `what` names it in the error. */
+function publicKeyFromHex(hex, what = "key") {
+  if (!PUB_HEX.test(hex || "")) throw new Error(`${what} must be a 1952-byte ML-DSA-65 key in hex`);
   return crypto.createPublicKey({ key: { kty: "AKP", alg: "ML-DSA-65", pub: Buffer.from(hex, "hex").toString("base64url") }, format: "jwk" });
 }
 
-/** What the enclave's ML-DSA-65 key signs to bind a hybrid voter key to an identity in a scope. */
-function voterPqEnrollmentMessage(voterPubKey, voterPubKeyPq, scope, identityHash, weight) {
-  const pqHash = crypto.createHash("sha256").update(Buffer.from(voterPubKeyPq, "hex")).digest("hex");
-  return crypto.createHash("sha256").update(["shyware-voter-pq-enrollment-v1", voterPubKey, pqHash, scope, identityHash,
-    ...(weight === undefined ? [] : ["weight:" + weight])].join("\n")).digest();
+/** Whether `signature` (bytes, or base64/hex text per `encoding`) is a valid ML-DSA-65 signature. */
+function verify(publicKey, message, signature, encoding = "base64") {
+  try {
+    const sig = Buffer.isBuffer(signature) ? signature : Buffer.from(String(signature || ""), encoding);
+    return Boolean(publicKey) && sig.length === SIGNATURE_BYTES && crypto.verify(null, Buffer.from(message), publicKey, sig);
+  } catch { return false; }
 }
 
-/** idv_attestation_sig_pq for a hybrid voter key, or undefined (no key on the request, or no ML-DSA on this runtime). */
-function attestVoterPq(pq, { voterPubKey, voterPubKeyPq, scope, identityHash, weight }) {
-  if (!pq || voterPubKeyPq === undefined) return undefined;
-  publicKeyFromHex(voterPubKeyPq);
-  return signPq(pq, voterPqEnrollmentMessage(voterPubKey, voterPubKeyPq, scope, identityHash, weight));
+/** Same key? (KeyObjects, by raw public bytes.) */
+function sameKey(a, b) {
+  return Boolean(a && b) && rawPublicHex(a) === rawPublicHex(b);
 }
 
-function verifyPq(publicKey, message, signatureBase64) {
-  try { return crypto.verify(null, Buffer.from(message), publicKey, Buffer.from(String(signatureBase64 || ""), "base64")); } catch { return false; }
-}
-
-module.exports = { supported, loadOrGenerate, rawPublicHex, signPq, PQ_PUB_HEX, publicKeyFromHex, voterPqEnrollmentMessage, attestVoterPq, verifyPq };
+module.exports = { PUB_HEX, SIGNATURE_BYTES, rawPublicHex, loadOrGenerate, rootSeed, publicKeyFromHex, verify, sameKey };

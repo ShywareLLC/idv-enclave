@@ -2,14 +2,14 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const Database = require("better-sqlite3");
-const { keyAttestationMessage, keyRequestMessage, ballotKeyRequestMessage, delegateRequestMessage, verifyEd25519, hmacHex, installVoteShareRoutes } = require("./voteShareGrants.cjs");
+const { keyAttestationMessage, keyRequestMessage, ballotKeyRequestMessage, delegateRequestMessage, verifySignature, hmacHex, installVoteShareRoutes } = require("./voteShareGrants.cjs");
 
-const enclave = crypto.generateKeyPairSync("ed25519");
-const enclavePub = enclave.publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
+const enclave = crypto.generateKeyPairSync("ml-dsa-65");
+const enclavePub = require('./pqKey.cjs').rawPublicHex(enclave.publicKey);
 const ENROLL_SECRET = "5e".repeat(32);
 const COMMITMENT = crypto.createHash("sha256").update(Buffer.from(ENROLL_SECRET, "hex")).digest("hex");
-require("./identityHash.cjs").configureIdentityHash(enclave.privateKey);
-const devicePub = crypto.generateKeyPairSync("ed25519").publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
+require("./identityHash.cjs").configureIdentityHash(Buffer.alloc(32, 7));
+const devicePub = require('./pqKey.cjs').rawPublicHex(crypto.generateKeyPairSync("ml-dsa-65").publicKey);
 
 function setup(extra = {}) {
   const routes = {};
@@ -57,7 +57,7 @@ test("only the enrolled device's secret gets its key vouched for", async () => {
   const enrolled = (await call("/device-secret/enroll", { session_id: "s1", user_id: "alice", enrollment_secret: ENROLL_SECRET })).body;
   const ok = await call("/vote-share/attest-key", keyRequest(enrolled));
   assert.equal(ok.status, 200);
-  assert.equal(verifyEd25519(enclavePub, keyAttestationMessage("alice", devicePub), ok.body.key_attestation_sig), true);
+  assert.equal(verifySignature(enclavePub, keyAttestationMessage("alice", devicePub), ok.body.key_attestation_sig), true);
   assert.equal((await call("/vote-share/attest-key", keyRequest(enrolled, { secret: "11".repeat(32) }))).status, 403, "wrong secret");
   assert.equal((await call("/vote-share/attest-key", keyRequest(enrolled, { userId: "bob" }))).status, 403, "another account");
   const stale = new Date(Date.now() - 3600e3).toISOString();
@@ -135,7 +135,7 @@ test("an approved browser borrows the phone's verification until the approval en
   assert.equal(browser.status, 200);
   assert.notEqual(browser.body.device_id, phone.device_id);
 
-  const browserPub = "ab".repeat(32), phonePub = "cd".repeat(32);
+  const browserPub = "ab".repeat(1952), phonePub = "cd".repeat(1952);
   const fromBrowser = await attest(browser.body, browserPub, "poll-1");
   const fromPhone = await attest(phone, phonePub, "poll-1");
   assert.equal(fromBrowser.status, 200);
@@ -179,27 +179,21 @@ test("without a scope policy, slash scopes are refused and polls still attest", 
   assert.equal((await call("/attest", attestBody(enrolled, "POLL-1"))).status, 200);
 });
 
-test("a hybrid ballot key: the MAC covers the ML-DSA-65 key and the enclave binds both keys with its own ML-DSA-65 key", async () => {
-  const { rawPublicHex, voterPqEnrollmentMessage } = require("./pqKey.cjs");
-  const enclavePq = crypto.generateKeyPairSync("ml-dsa-65");
-  const { call } = setup({ pqKey: enclavePq });
+test("a ballot key is ML-DSA-65: the MAC covers it, the enclave signs it with its own ML-DSA-65 key, and an Ed25519 key is refused", async () => {
+  const { call } = setup();
   const enrolled = (await call("/device-secret/enroll", { session_id: "s1", user_id: "alice", enrollment_secret: ENROLL_SECRET })).body;
-  const pq = rawPublicHex(crypto.generateKeyPairSync("ml-dsa-65").publicKey);
-  const ballot = ({ macPq = pq, sentPq = pq } = {}) => {
+  const ballot = (key = devicePub, macKey = key) => {
     const timestamp = new Date().toISOString();
-    return { user_id: "alice", device_id: enrolled.device_id, voter_pub_key: devicePub, voter_pub_key_pq: sentPq, poll_id: "poll-1", timestamp,
-      identity_key: enrolled.identity_key_hex, mac: hmacHex(enrolled.secret_hex, ballotKeyRequestMessage("alice", enrolled.device_id, devicePub, "poll-1", timestamp, macPq)) };
+    return { user_id: "alice", device_id: enrolled.device_id, voter_pub_key: key, poll_id: "poll-1", timestamp,
+      identity_key: enrolled.identity_key_hex, mac: hmacHex(enrolled.secret_hex, ballotKeyRequestMessage("alice", enrolled.device_id, macKey, "poll-1", timestamp)) };
   };
   const ok = await call("/attest", ballot());
   assert.equal(ok.status, 200);
-  const ed = crypto.createHash("sha256").update(devicePub + "poll-1" + ok.body.identity_hash).digest();
-  assert.equal(crypto.verify(null, ed, enclave.publicKey, Buffer.from(ok.body.idv_attestation_sig, "hex")), true, "the Ed25519 signature is unchanged");
-  assert.equal(crypto.verify(null, voterPqEnrollmentMessage(devicePub, pq, "poll-1", ok.body.identity_hash), enclavePq.publicKey,
-    Buffer.from(ok.body.idv_attestation_sig_pq, "base64")), true);
-  const other = rawPublicHex(crypto.generateKeyPairSync("ml-dsa-65").publicKey);
-  assert.equal((await call("/attest", ballot({ sentPq: other }))).status, 403, "a PQ key swapped after the device MACed its own");
-  assert.equal((await call("/attest", ballot({ sentPq: "ab" }))).status, 400);
-  const plain = await call("/attest", (() => { const b = ballot(); delete b.voter_pub_key_pq; b.mac = hmacHex(enrolled.secret_hex, ballotKeyRequestMessage("alice", enrolled.device_id, devicePub, "poll-1", b.timestamp)); return b; })());
-  assert.equal(plain.status, 200);
-  assert.equal(plain.body.idv_attestation_sig_pq, undefined, "an Ed25519-only key gets an Ed25519-only attestation");
+  assert.equal(ok.body.idv_attestation_sig_pq, undefined);
+  const digest = crypto.createHash("sha256").update(devicePub + "poll-1" + ok.body.identity_hash).digest();
+  assert.equal(crypto.verify(null, digest, enclave.publicKey, Buffer.from(ok.body.idv_attestation_sig, "hex")), true);
+  const other = require("./pqKey.cjs").rawPublicHex(crypto.generateKeyPairSync("ml-dsa-65").publicKey);
+  assert.equal((await call("/attest", ballot(other, devicePub))).status, 403, "a key swapped after the device MACed its own");
+  const ed = crypto.generateKeyPairSync("ed25519").publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
+  assert.equal((await call("/attest", ballot(ed))).status, 400, "an Ed25519 ballot key");
 });

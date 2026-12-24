@@ -4,13 +4,13 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const Database = require("better-sqlite3");
 const g = require("./voteShareGrants.cjs");
-const enclave = crypto.generateKeyPairSync("ed25519");
-require("./identityHash.cjs").configureIdentityHash(enclave.privateKey);
+const enclave = crypto.generateKeyPairSync("ml-dsa-65");
+require("./identityHash.cjs").configureIdentityHash(Buffer.alloc(32, 7));
 const { identityHashOf } = require("./identityHash.cjs");
 const { tenantDevice, credentialIsTheirs, createChallengeStore, CHALLENGE_TTL_MS } = require("./identusAdmission.cjs");
 
 const NOW = Date.parse("2026-12-20T15:00:00Z");
-const SECRET = "1".repeat(64), IDKEY = "2".repeat(64), PUB = "3".repeat(64), DEVICE = "00000000-0000-4000-8000-000000000001";
+const SECRET = "1".repeat(64), IDKEY = "2".repeat(64), PUB = "3".repeat(3904), DEVICE = "00000000-0000-4000-8000-000000000001";
 const SCOPE = "bigglom/voting/p1";
 
 function dbWith(userId, documentKey = "P:USA:X123") {
@@ -65,17 +65,10 @@ test("a challenge answers only its own tenant, scope and key, once, and expires"
   assert.equal(store.get(req), null);
 });
 
-// A hybrid key: the device MACs the hash of its ML-DSA-65 key, so the
-// post-quantum key can't be swapped (or added) on the way in.
-test("a hybrid pair's ML-DSA-65 key is part of the device proof", () => {
+// The ballot key is ML-DSA-65 and part of the device proof; an Ed25519 key is refused.
+test("the ML-DSA-65 ballot key is part of the device proof", () => {
   const db = dbWith("bigglom:u1");
-  const pq = require("./pqKey.cjs").rawPublicHex(crypto.generateKeyPairSync("ml-dsa-65").publicKey);
-  const timestamp = new Date(NOW).toISOString();
-  const mac = g.hmacHex(SECRET, g.ballotKeyRequestMessage("bigglom:u1", DEVICE, PUB, SCOPE, timestamp, pq));
-  const hybrid = { user_id: "bigglom:u1", device_id: DEVICE, voter_pub_key: PUB, voter_pub_key_pq: pq, scope: SCOPE, timestamp, mac, identity_key: IDKEY };
-  assert.equal(tenantDevice(db, "bigglom", hybrid, NOW), "P:USA:X123");
   const swapped = require("./pqKey.cjs").rawPublicHex(crypto.generateKeyPairSync("ml-dsa-65").publicKey);
-  assert.equal(tenantDevice(db, "bigglom", { ...hybrid, voter_pub_key_pq: swapped }, NOW), null);
-  assert.equal(tenantDevice(db, "bigglom", { ...body("bigglom:u1"), voter_pub_key_pq: pq }, NOW), null, "added after the MAC");
-  assert.equal(tenantDevice(db, "bigglom", { ...hybrid, voter_pub_key_pq: "ab" }, NOW), null);
+  assert.equal(tenantDevice(db, "bigglom", { ...body("bigglom:u1"), voter_pub_key: swapped }, NOW), null, "swapped after the MAC");
+  assert.equal(tenantDevice(db, "bigglom", { ...body("bigglom:u1"), voter_pub_key: "ab".repeat(32) }, NOW), null, "an Ed25519-sized key");
 });

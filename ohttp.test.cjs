@@ -13,14 +13,14 @@ const listen = (handler, host = "127.0.0.1") => new Promise((resolve) => {
 async function legacyX25519Config(signing) {
   const {DhkemX25519HkdfSha256} = require("@hpke/core");
   const kem = new DhkemX25519HkdfSha256();
-  const seed = signing.export({type: "pkcs8", format: "der"}).subarray(-32);
+  const seed = signing;
   const pair = await kem.deriveKeyPair(crypto.hkdfSync("sha256", seed, "populist-idv-ohttp", "v1", 32));
   return ohttp.keyConfig(1, Buffer.from(await kem.serializePublicKey(pair.publicKey)));
 }
 
-test("the gateway keys are derived from the signing key: X-Wing first, X25519 unchanged", async () => {
-  const signing = crypto.generateKeyPairSync("ed25519").privateKey;
-  const [a, b, other] = await Promise.all([signing, signing, crypto.generateKeyPairSync("ed25519").privateKey].map(ohttp.deriveGatewayKeys));
+test("the gateway keys are derived from the root seed: X-Wing first, X25519 unchanged", async () => {
+  const signing = crypto.randomBytes(32);
+  const [a, b, other] = await Promise.all([signing, signing, crypto.randomBytes(32)].map(ohttp.deriveGatewayKeys));
   assert.deepEqual(a.map((k) => k.config.toString("hex")), b.map((k) => k.config.toString("hex")));
   assert.notEqual(a[0].config.toString("hex"), other[0].config.toString("hex"));
   const [xwing, x25519] = a;
@@ -36,7 +36,7 @@ test("the gateway keys are derived from the signing key: X-Wing first, X25519 un
 });
 
 test("a sealed request is served by the ordinary routes; the edge's word comes only from the outer request", async () => {
-  const signing = crypto.generateKeyPairSync("ed25519").privateKey;
+  const signing = crypto.randomBytes(32);
   const keys = await ohttp.deriveGatewayKeys(signing);
   const app = express();
   app.use(express.json());
@@ -71,14 +71,14 @@ test("a sealed request is served by the ordinary routes; the edge's word comes o
 
     const garbage = await fetch(`${base}/ohttp`, {method: "POST", headers: {"content-type": "message/ohttp-req"}, body: Buffer.alloc(80, 1)});
     assert.equal(garbage.status, 400);
-    const [otherKey] = await ohttp.deriveGatewayKeys(crypto.generateKeyPairSync("ed25519").privateKey);
+    const [otherKey] = await ohttp.deriveGatewayKeys(crypto.randomBytes(32));
     const wrong = await ohttp.encapsulate(otherKey.config, ohttp.encodeRequest({method: "GET", path: "/health"}));
     assert.equal((await fetch(`${base}/ohttp`, {method: "POST", headers: {"content-type": "message/ohttp-req"}, body: wrong.sealed})).status, 400);
   } finally { inner.close(); outer.close(); }
 });
 
 test("gateway and client round trip on both suites, including a response with no header or body sections", async () => {
-  const keys = await ohttp.deriveGatewayKeys(crypto.generateKeyPairSync("ed25519").privateKey);
+  const keys = await ohttp.deriveGatewayKeys(crypto.randomBytes(32));
   const gateway = ohttp.createGateway(keys);
   for (const key of keys) {
     const message = ohttp.encodeRequest({method: "GET", authority: "attest.thumbprint.us", path: "/health"});

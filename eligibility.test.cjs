@@ -17,7 +17,7 @@ test('messages match core protocol/eligibility byte for byte', () => {
 });
 
 test('only the authority signs a request; restores reference an action', () => {
-  const authority = crypto.generateKeyPairSync('ed25519'), stranger = crypto.generateKeyPairSync('ed25519');
+  const authority = crypto.generateKeyPairSync('ml-dsa-65'), stranger = crypto.generateKeyPairSync('ml-dsa-65');
   const body = { action_type: 'rescind', action_nonce: '02'.repeat(32), reason: 'ineligible', target_commitment: 'c'.repeat(64) };
   const sign = (key, b) => crypto.sign(null, e.requestMessage('p', b.action_nonce, b.action_type, b.reason, b.target_commitment, b.referenced_action_id || ''), key).toString('base64');
   assert.ok(e.verifyRequest({ ...body, authority_sig: sign(authority.privateKey, body) }, 'p', authority.publicKey).id);
@@ -33,13 +33,13 @@ function snapshot(p, votes, voters) {
   const records = JSON.stringify({ contract: 'shyvoting-inspection-v1', poll: p, votes, voters });
   return { records, records_root: hash('shyvoting-state-v2:poll:poll\0' + records) };
 }
-const keyX = 'a1'.repeat(32), keyY = 'b2'.repeat(32);
+const keyX = 'a1'.repeat(1952), keyY = 'b2'.repeat(1952);
 const X = '1'.repeat(64), Y = '2'.repeat(64);
 const owner = (k) => hash('partition-migration-auth:' + k + ':poll');
 const votes = [{ ballot_id: 'd'.repeat(64), choices: ['yes'], voter_pub_key_hash: owner(keyY) }, { ballot_id: 'e'.repeat(64), choices: ['no'], voter_pub_key_hash: owner(keyX) }];
 const voters = [{ identity_hash: X }, { identity_hash: Y }];
 const ownersOf = (id) => e.ownerHashes('poll', id === X ? [keyX] : id === Y ? [keyY] : [], []);
-const auth = crypto.generateKeyPairSync('ed25519').publicKey;
+const auth = crypto.generateKeyPairSync('ml-dsa-65').publicKey;
 
 test('the gate drops a rescinded pair, even from a paused poll, and only that', () => {
   const actions = [{ action_id: 'a1', action_type: 'rescind', identity_hash: X }];

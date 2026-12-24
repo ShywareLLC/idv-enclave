@@ -1,7 +1,7 @@
 // The delete-only eligibility authority, on the enclave's side (core
 // protocol/eligibility; patent Claims 10-14).
 //
-// The operator delegates the authority one Ed25519 key (Thumbprint:
+// The operator delegates the authority one ML-DSA-65 key (Thumbprint:
 // ELIGIBILITY_AUTHORITY_PUBKEY_HEX, the same key as the validator's
 // --eligibility-authority-pubkey). The authority signs a request naming a
 // participant only through a hiding commitment; this enclave opens it,
@@ -54,7 +54,8 @@ function activeActions(actions) {
   return active;
 }
 
-const ed25519Key = (hex) => crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(hex, "hex")]), format: "der", type: "spki" });
+const pq = require("./pqKey.cjs");
+const authorityKey = (hex) => pq.publicKeyFromHex(hex, "the eligibility authority's key");
 
 // Checks a request's shape and the authority's signature; returns the action id.
 function verifyRequest(body, scope, authorityKey) {
@@ -65,18 +66,17 @@ function verifyRequest(body, scope, authorityKey) {
   if ((action_type === "restore") !== (referenced_action_id !== "")) throw new Error("A restore, and only a restore, references an action");
   const id = actionId(action_nonce);
   const request = requestMessage(scope, action_nonce, action_type, reason, target_commitment, referenced_action_id);
-  if (!authorityKey || !crypto.verify(null, request, authorityKey, Buffer.from(String(authority_sig || ""), "base64"))) throw new Error("Invalid eligibility authority signature");
+  if (!pq.verify(authorityKey, request, authority_sig)) throw new Error("Invalid eligibility authority signature");
   return { id, request };
 }
 
 // The tx-15 envelope the chain takes. Go's []byte fields are base64 in JSON.
-function buildActionTx(body, identityHash, request, privateKey, signPqFn) {
+function buildActionTx(body, identityHash, request, privateKey) {
   const cosign = cosignMessage(request, identityHash);
-  const pq = signPqFn ? signPqFn(cosign) : undefined;
   const data = {
     scoping_id: body.poll_id, action_nonce: body.action_nonce, action_type: body.action_type, reason: body.reason,
     target_commitment: body.target_commitment, ...(body.referenced_action_id ? { referenced_action_id: body.referenced_action_id } : {}),
-    identity_hash: identityHash, enclave_sig: crypto.sign(null, cosign, privateKey).toString("base64"), ...(pq ? { enclave_sig_pq: pq } : {}),
+    identity_hash: identityHash, enclave_sig: crypto.sign(null, cosign, privateKey).toString("base64"),
   };
   return { type: 15, signature: body.authority_sig, data };
 }
@@ -105,4 +105,4 @@ function ownerHashes(pollId, deviceKeys, recoveredOwners) {
   return set;
 }
 
-module.exports = { ADVERSE, actionId, targetCommitment, requestMessage, cosignMessage, flushMessage, activeActions, ed25519Key, verifyRequest, buildActionTx, applyRescissions, ownerHashes };
+module.exports = { ADVERSE, actionId, targetCommitment, requestMessage, cosignMessage, flushMessage, activeActions, authorityKey, verifyRequest, buildActionTx, applyRescissions, ownerHashes };

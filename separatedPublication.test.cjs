@@ -2,9 +2,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { buildSeparatedRelease, signSeparatedRelease, deviceSigMessage } = require('./separatedPublication.cjs');
-const authority = crypto.generateKeyPairSync('ed25519');
-const device = crypto.generateKeyPairSync('ed25519');
-const voter = device.publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('hex');
+const authority = crypto.generateKeyPairSync('ml-dsa-65');
+const device = crypto.generateKeyPairSync('ml-dsa-65');
+const voter = require('./pqKey.cjs').rawPublicHex(device.publicKey);
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const identity = 'b'.repeat(64), beacon = 'c'.repeat(64);
 const poll = {poll_id:'poll',options:['yes','no'],voting_method:'plurality',status:'open',start_time:0,end_time:9999999999};
@@ -73,8 +73,8 @@ test('stale supplemental authorization cannot override canonical device ownershi
 });
 
 test('mixed cast/change/withdraw batch is atomic, retryable and reports the failing index',()=>{
- const other=crypto.generateKeyPairSync('ed25519');
- const otherPub=other.publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('hex');
+ const other=crypto.generateKeyPairSync('ml-dsa-65');
+ const otherPub=require('./pqKey.cjs').rawPublicHex(other.publicKey);
  const otherIdentity='1'.repeat(64);
  function otherInput(type,choices,nonce,old){
   const envelope=input(type,choices,nonce,old),data=envelope.data;
@@ -106,37 +106,17 @@ test('device signatures cover the choices in the same encoding as core ballotrul
  assert.equal(deviceSigMessage(6, 'n2', 'poll', ['a|b', 'été']), 'update:n2:poll:2|3:a|b|5:été');
 });
 
-test('hybrid voter keys: both signatures checked, bound by the enclave, required from the activation time, and never released',()=>{
- const {voterPqEnrollmentMessage,rawPublicHex}=require('./pqKey.cjs');
- const enclavePq=crypto.generateKeyPairSync('ml-dsa-65'),voterPq=crypto.generateKeyPairSync('ml-dsa-65');
- const pqPub=rawPublicHex(voterPq.publicKey);
- const options={pqPublicKey:enclavePq.publicKey,pqRequiredFrom:50};
- function hybrid(type,choices,nonce,old,{voterKey=voterPq.privateKey,enclaveKey=enclavePq.privateKey}={}){
-  const envelope=input(type,choices,nonce,old),data=envelope.data;
-  data.voter_pub_key_pq=pqPub;
-  data.idv_attestation_sig_pq=crypto.sign(null,voterPqEnrollmentMessage(voter,pqPub,'poll',identity),enclaveKey).toString('base64');
-  data.voter_sig_pq=crypto.sign(null,Buffer.from(deviceSigMessage(type,nonce,'poll',choices)),voterKey).toString('base64');
-  return envelope;
- }
- const b=(state,inputs,now=100)=>buildSeparatedRelease(state,inputs,authority.publicKey,{'1':beacon},now,null,[],options);
- const first=b(snapshot(),[hybrid(2,['yes'],'a'.repeat(64))]);
- assert.equal(first.ballots.length,1);
- const wire=JSON.stringify(signSeparatedRelease(first,authority.privateKey));
- for(const field of ['voter_pub_key_pq','voter_sig_pq','idv_attestation_sig_pq',pqPub.slice(0,64)])assert.equal(wire.includes(field),false,field);
- const changed=b(snapshot(first.ballots,first.participants),[hybrid(6,['no'],'d'.repeat(64),first.ballots[0].ballot_id)]);
- assert.deepEqual(changed.ballots[0].choices,['no']);
- // A forged signature (another key) fails, Ed25519 or ML-DSA-65.
+test('voter keys are ML-DSA-65 only: a forged or Ed25519 signature, or an Ed25519 key, is refused',()=>{
  const stranger=crypto.generateKeyPairSync('ml-dsa-65').privateKey;
- assert.throws(()=>b(snapshot(),[hybrid(2,['yes'],'a'.repeat(64),undefined,{voterKey:stranger})]),/post-quantum voter signature/);
- assert.throws(()=>b(snapshot(),[hybrid(2,['yes'],'a'.repeat(64),undefined,{enclaveKey:stranger})]),/post-quantum enrollment signature/);
- // A swapped PQ key: the enclave's binding no longer matches.
- const swapped=hybrid(2,['yes'],'a'.repeat(64));swapped.data.voter_pub_key_pq=rawPublicHex(crypto.generateKeyPairSync('ml-dsa-65').publicKey);
- assert.throws(()=>b(snapshot(),[swapped]),/post-quantum/);
- // Ed25519-only: accepted before the activation time, refused from it.
- assert.equal(b(snapshot(),[input(2,['yes'])],49).ballots.length,1);
- assert.throws(()=>b(snapshot(),[input(2,['yes'])],100),/Post-quantum voter key required/);
- // Without an enclave ML-DSA key, a PQ signature can't be checked, so it is refused rather than ignored.
- assert.throws(()=>buildSeparatedRelease(snapshot(),[hybrid(2,['yes'],'a'.repeat(64))],authority.publicKey,{'1':beacon},100),/post-quantum enrollment/);
+ const forged=input(2,['yes']);forged.data.voter_sig=crypto.sign(null,Buffer.from(deviceSigMessage(2,forged.data.submission_nonce,'poll',['yes'])),stranger).toString('base64');
+ assert.throws(()=>build(snapshot(),[forged]),/voter device signature/);
+ const unbound=input(2,['yes']);unbound.data.idv_attestation_sig=crypto.sign(null,Buffer.alloc(32),authority.privateKey).toString('base64');
+ assert.throws(()=>build(snapshot(),[unbound]),/enrollment authority signature/);
+ const ed=crypto.generateKeyPairSync('ed25519');
+ const classical=input(2,['yes']);classical.data.voter_pub_key=ed.publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('hex');
+ assert.throws(()=>build(snapshot(),[classical]),/Invalid enrollment identity or device key/);
+ const edSig=input(2,['yes']);edSig.data.voter_sig=crypto.sign(null,Buffer.from('x'),ed.privateKey).toString('base64');
+ assert.throws(()=>build(snapshot(),[edSig]),/voter device signature/);
 });
 
 test('an open-ended poll (end_time 0) stays open until it is closed',()=>{

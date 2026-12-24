@@ -19,7 +19,7 @@
 // signature with the enclave's public key; nobody can check who it was for.
 const crypto = require("node:crypto");
 const { identityHashOf } = require("./identityHash.cjs");
-const { provenDevice, openDocument, UID, DEVICE_ID, MAC_HEX, PUB_HEX, MAX_SKEW_MS } = require("./voteShareGrants.cjs");
+const { provenDevice, openDocument, UID, DEVICE_ID, MAC_HEX, KEY_HEX, MAX_SKEW_MS } = require("./voteShareGrants.cjs");
 
 const POLL_ID = /^[0-9A-Fa-f-]{1,128}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -32,7 +32,8 @@ function stampMessage(pollId, height, recordsRoot, nonceHex) {
   return ["shyware-participation-stamp-v1", pollId, String(height), recordsRoot, nonceHex].join("\n");
 }
 
-/// Stamp wire form: base64url(height u64 BE || records_root 32 || nonce 16 || Ed25519 sig 64).
+/// Stamp wire form: base64url(height u64 BE || records_root 32 || nonce 16 || ML-DSA-65 sig 3309).
+const STAMP_BYTES = 8 + 32 + 16 + 3309;
 function encodeStamp({ height, recordsRoot, nonceHex, signatureHex }) {
   const h = Buffer.alloc(8);
   h.writeBigUInt64BE(BigInt(height));
@@ -40,9 +41,9 @@ function encodeStamp({ height, recordsRoot, nonceHex, signatureHex }) {
 }
 
 function decodeStamp(token) {
-  if (typeof token !== "string" || !/^[A-Za-z0-9_-]{160}$/.test(token)) return null;
+  if (typeof token !== "string" || !/^[A-Za-z0-9_-]{4487}$/.test(token)) return null;
   const bytes = Buffer.from(token, "base64url");
-  if (bytes.length !== 120) return null;
+  if (bytes.length !== STAMP_BYTES) return null;
   return { height: Number(bytes.readBigUInt64BE(0)), recordsRoot: bytes.subarray(8, 40).toString("hex"),
     nonceHex: bytes.subarray(40, 56).toString("hex"), signatureHex: bytes.subarray(56).toString("hex") };
 }
@@ -68,7 +69,7 @@ function installParticipationStamp(app, { db, privateKey, readInspection, log = 
     const { user_id, device_id, poll_id, timestamp, mac, identity_key } = req.body || {};
     if (typeof user_id !== "string" || !UID.test(user_id) || typeof device_id !== "string" || !DEVICE_ID.test(device_id)
         || typeof poll_id !== "string" || !POLL_ID.test(poll_id) || typeof mac !== "string" || !MAC_HEX.test(mac)
-        || typeof identity_key !== "string" || !PUB_HEX.test(identity_key) || typeof timestamp !== "string") {
+        || typeof identity_key !== "string" || !KEY_HEX.test(identity_key) || typeof timestamp !== "string") {
       return res.status(400).json({ error: "user_id, device_id, poll_id, timestamp, mac and identity_key are required" });
     }
     const at = Date.parse(timestamp);

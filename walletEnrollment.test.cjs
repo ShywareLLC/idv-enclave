@@ -29,11 +29,11 @@ test('an independent EIP-191 vector recovers its signer', () => {
 });
 
 test('the enclave enrolls a device only for the wallet that signed', () => {
-  const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
-  configureIdentityHash(privateKey);
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ml-dsa-65');
+  configureIdentityHash(Buffer.alloc(32, 7));
   const w = wallet();
   const other = wallet();
-  const device = crypto.randomBytes(32).toString('hex');
+  const device = require('./pqKey.cjs').rawPublicHex(crypto.generateKeyPairSync('ml-dsa-65').publicKey);
   const scope = 'keybox/store/vault';
   const now = 1_800_000_000;
   const request = { scope, device_pub_key: device, wallet_address: w.address, issued_at: now, wallet_sig: w.sign(walletEnrollmentMessage(scope, device, now)) };
@@ -44,7 +44,7 @@ test('the enclave enrolls a device only for the wallet that signed', () => {
   assert.ok(crypto.verify(null, message, publicKey, Buffer.from(out.idv_attestation_sig, 'base64')), 'same attestation shape as Didit enrollment');
 
   assert.throws(() => enrollWallet({ ...request, wallet_address: other.address }, privateKey, now), /did not sign/, 'claiming someone else\'s address');
-  assert.throws(() => enrollWallet({ ...request, device_pub_key: crypto.randomBytes(32).toString('hex') }, privateKey, now), /did not sign/, 'another device');
+  assert.throws(() => enrollWallet({ ...request, device_pub_key: require('./pqKey.cjs').rawPublicHex(crypto.generateKeyPairSync('ml-dsa-65').publicKey) }, privateKey, now), /did not sign/, 'another device');
   assert.throws(() => enrollWallet({ ...request, scope: 'keybox/store/other' }, privateKey, now), /did not sign/, 'another scope');
   assert.throws(() => enrollWallet(request, privateKey, now + 601), /Stale/);
   assert.throws(() => enrollWallet({ ...request, scope: 'Bad/store/x' }, privateKey, now), /Invalid scope/);
@@ -53,10 +53,10 @@ test('the enclave enrolls a device only for the wallet that signed', () => {
 });
 
 test('a wallet entry is keyed: not sha256 of the public address, stable per enclave key and scope', () => {
-  const { privateKey } = crypto.generateKeyPairSync('ed25519');
+  const { privateKey } = crypto.generateKeyPairSync('ml-dsa-65');
   const address = '0x2c7536e3605d9c16a7a3d7b1898e529396a65c23';
   const scope = 'keybox/store/vault';
-  configureIdentityHash(privateKey);
+  configureIdentityHash(Buffer.alloc(32, 7));
   const keyed = walletIdentityHash(address, scope);
   assert.match(keyed, /^[0-9a-f]{64}$/);
   assert.notEqual(keyed, crypto.createHash('sha256').update(address + ':' + scope).digest('hex'));
@@ -64,19 +64,19 @@ test('a wallet entry is keyed: not sha256 of the public address, stable per encl
   assert.notEqual(walletIdentityHash(address, 'keybox/store/other'), keyed);
   // Separate from the Didit key: the same input under identityHashOf differs.
   assert.notEqual(require('./identityHash.cjs').identityHashOf(address, scope), keyed);
-  configureIdentityHash(crypto.generateKeyPairSync('ed25519').privateKey);
+  configureIdentityHash(Buffer.alloc(32, 9));
   assert.notEqual(walletIdentityHash(address, scope), keyed);
-  configureIdentityHash(privateKey);
+  configureIdentityHash(Buffer.alloc(32, 7));
   assert.equal(walletIdentityHash(address, scope), keyed);
 });
 
 test('a weighted poll binds the grant weight exactly as the gate verifies it; the holder scope enrolls', () => {
-  const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
-  configureIdentityHash(privateKey);
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ml-dsa-65');
+  configureIdentityHash(Buffer.alloc(32, 7));
   const { enrollmentMessage } = require('./separatedPublication.cjs');
   const { walletHolderRef } = require('./walletEnrollment.cjs');
   const w = wallet();
-  const device = crypto.randomBytes(32).toString('hex');
+  const device = require('./pqKey.cjs').rawPublicHex(crypto.generateKeyPairSync('ml-dsa-65').publicKey);
   const now = 1_800_000_000;
   const req = scope => ({ scope, device_pub_key: device, wallet_address: w.address, issued_at: now, wallet_sig: w.sign(walletEnrollmentMessage(scope, device, now)) });
 
@@ -96,29 +96,23 @@ test('a weighted poll binds the grant weight exactly as the gate verifies it; th
   assert.throws(() => enrollWallet(req('dao/recovery/other'), privateKey, now), /Invalid scope/);
 });
 
-// A hybrid device key: the wallet signs the hash of its ML-DSA-65 key, and
-// the enclave binds both keys with its own ML-DSA-65 key, the enrollment
-// admission checks (separatedPublication.cjs) whatever the provider.
-test('a hybrid device key gets the post-quantum enrollment signature too', () => {
+// The device key is ML-DSA-65; the wallet signs its hash, so it can't be
+// swapped on the way in, and the enclave signs the enrollment with ML-DSA-65.
+test('a wallet enrollment binds an ML-DSA-65 device key', () => {
   const pqKey = require('./pqKey.cjs');
-  const { privateKey } = crypto.generateKeyPairSync('ed25519');
-  configureIdentityHash(privateKey);
-  const enclavePq = crypto.generateKeyPairSync('ml-dsa-65');
+  const enclave = crypto.generateKeyPairSync('ml-dsa-65');
+  configureIdentityHash(Buffer.alloc(32, 7));
   const w = wallet();
-  const device = crypto.randomBytes(32).toString('hex');
-  const devicePq = pqKey.rawPublicHex(crypto.generateKeyPairSync('ml-dsa-65').publicKey);
+  const device = pqKey.rawPublicHex(crypto.generateKeyPairSync('ml-dsa-65').publicKey);
   const scope = 'bigglom/voting/p1';
   const now = 1_800_000_000;
-  const request = { scope, device_pub_key: device, device_pub_key_pq: devicePq, wallet_address: w.address, issued_at: now,
-    wallet_sig: w.sign(walletEnrollmentMessage(scope, device, now, devicePq)) };
-  const out = enrollWallet(request, privateKey, now, { pqKey: enclavePq });
-  assert.ok(pqKey.verifyPq(enclavePq.publicKey, pqKey.voterPqEnrollmentMessage(device, devicePq, scope, out.identity_hash), out.idv_attestation_sig_pq));
-  // The wallet signed the Ed25519-only message: the PQ signature can't be added.
-  assert.throws(() => enrollWallet({ ...request, wallet_sig: w.sign(walletEnrollmentMessage(scope, device, now)) }, privateKey, now, { pqKey: enclavePq }), /did not sign/);
+  const request = { scope, device_pub_key: device, wallet_address: w.address, issued_at: now, wallet_sig: w.sign(walletEnrollmentMessage(scope, device, now)) };
+  assert.equal(walletEnrollmentMessage(scope, device, now).includes(device), false, 'the wallet shows the key\'s hash, not 3904 characters');
+  const out = enrollWallet(request, enclave.privateKey, now);
+  const message = require('./separatedPublication.cjs').enrollmentMessage(device, scope, out.identity_hash);
+  assert.ok(pqKey.verify(enclave.publicKey, message, out.idv_attestation_sig));
+  assert.equal(out.idv_attestation_sig_pq, undefined);
   const swapped = pqKey.rawPublicHex(crypto.generateKeyPairSync('ml-dsa-65').publicKey);
-  assert.throws(() => enrollWallet({ ...request, device_pub_key_pq: swapped }, privateKey, now, { pqKey: enclavePq }), /did not sign/);
-  assert.throws(() => enrollWallet({ ...request, device_pub_key_pq: 'ab' }, privateKey, now), /post-quantum/);
-  // Ed25519-only enrollments are unchanged: no PQ signature.
-  const plain = enrollWallet({ scope, device_pub_key: device, wallet_address: w.address, issued_at: now, wallet_sig: w.sign(walletEnrollmentMessage(scope, device, now)) }, privateKey, now, { pqKey: enclavePq });
-  assert.equal(plain.idv_attestation_sig_pq, undefined);
+  assert.throws(() => enrollWallet({ ...request, device_pub_key: swapped }, enclave.privateKey, now), /did not sign/);
+  assert.throws(() => enrollWallet({ ...request, device_pub_key: crypto.randomBytes(32).toString('hex') }, enclave.privateKey, now), /Invalid device key/);
 });

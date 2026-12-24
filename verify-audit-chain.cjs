@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Checks the audit bucket against a witnessed head (auditChain.cjs).
 //
-//   node verify-audit-chain.cjs --bucket <bucket> --head <witnessed head .json> [--pubkey <enclave Ed25519 hex>]
+//   node verify-audit-chain.cjs --bucket <bucket> --head <witnessed head .json> [--pubkey <enclave ML-DSA-65 hex>]
 //        [--backend oci|s3] [--namespace <ns> (oci)] [--endpoint <url> (s3)]
 //
 // The head file is the payload the TSA witness timestamped (tsa-witness-evidence,
@@ -10,7 +10,8 @@
 // OCI; the default AWS credential chain on S3),
 // recomputes the chain up to that seq and reports whether it reproduces the
 // head. Objects written before the chain existed carry no sequence and are
-// outside it.
+// outside it. Heads witnessed before 2026-12-24 carry the enclave's former
+// Ed25519 signature: check those with this file as of idv-enclave a553d22.
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const { createObjectStore } = require("./cloudAdapters.cjs");
@@ -26,8 +27,8 @@ if (!args.bucket || !args.head || (backend === "oci" && !args.namespace)) {
 async function main() {
   const witnessed = JSON.parse(fs.readFileSync(args.head, "utf8"));
   if (args.pubkey) {
-    const key = crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(args.pubkey, "hex")]), format: "der", type: "spki" });
-    const ok = crypto.verify(null, Buffer.from(headMessage(witnessed.seq, witnessed.head, witnessed.at)), key, Buffer.from(witnessed.signature, "hex"));
+    const pq = require("./pqKey.cjs");
+    const ok = pq.verify(pq.publicKeyFromHex(args.pubkey.trim().toLowerCase(), "--pubkey"), headMessage(witnessed.seq, witnessed.head, witnessed.at), witnessed.signature, "hex");
     console.log(`head signature: ${ok ? "valid" : "INVALID"}`);
     if (!ok) process.exit(1);
   }

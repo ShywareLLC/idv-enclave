@@ -3,7 +3,7 @@ const {createRecoveryApproval,approvedBiometricDecision}=require('./recoveryAuth
 const recoveryDeviceLabel=key=>key+'-freedom';
 const ownerHash=(key,poll)=>crypto.createHash('sha256').update('partition-migration-auth:'+key+':'+poll).digest('hex');
 async function streamBytes(stream,maximum){let chunks=[],size=0;for await(const chunk of stream){const b=Buffer.from(chunk);size+=b.length;if(size>maximum)throw Error('Provider record too large');chunks.push(b)}return Buffer.concat(chunks)}
-function installVoteRecovery({app,db,authorize,checkDiditSession,documentIdentityHash,extractFirebaseUidFromVendorData,relayBaseURL,getApiKey,privateKey,pqKey=null,workflowID}) {
+function installVoteRecovery({app,db,authorize,checkDiditSession,documentIdentityHash,extractFirebaseUidFromVendorData,relayBaseURL,getApiKey,privateKey,workflowID}) {
  db.exec(`CREATE TABLE IF NOT EXISTS vote_recovery_sessions(session_id TEXT PRIMARY KEY,enrollment_session_id TEXT NOT NULL,poll_id TEXT NOT NULL,voter_pub_key TEXT NOT NULL,user_id TEXT NOT NULL,created_at INTEGER NOT NULL,operation_hash TEXT);
  CREATE TABLE IF NOT EXISTS recovered_vote_devices(poll_id TEXT NOT NULL,identity_hash TEXT NOT NULL,voter_pub_key TEXT NOT NULL,owner_hash TEXT NOT NULL,key_label TEXT NOT NULL,PRIMARY KEY(poll_id,identity_hash,voter_pub_key));
  CREATE TABLE IF NOT EXISTS authorized_vote_devices(poll_id TEXT NOT NULL,identity_hash TEXT NOT NULL,voter_pub_key TEXT NOT NULL,PRIMARY KEY(poll_id,identity_hash,voter_pub_key));`);
@@ -17,7 +17,7 @@ function installVoteRecovery({app,db,authorize,checkDiditSession,documentIdentit
  app.post('/recovery/vote/start',async(req,res)=>{
   if(!authorize(req))return res.status(401).json({error:'unauthorized'});
   const {user_id,enrollment_session_id,scoping_id,voter_pub_key}=req.body||{};
-  if(!user_id||!enrollment_session_id||!scoping_id||!/^[0-9a-f]{64}$/.test(voter_pub_key||'')||!workflowID)return res.status(503).json({error:'Biometric recovery is unavailable'});
+  if(!user_id||!enrollment_session_id||!scoping_id||!require('./pqKey.cjs').PUB_HEX.test(voter_pub_key||'')||!workflowID)return res.status(503).json({error:'Biometric recovery is unavailable'});
   try{
    const verified=await identity(enrollment_session_id,user_id,scoping_id);
    const portrait=verified.decision.id_verification?.portrait_image || verified.decision.id_verification?.portrait_image_url;
@@ -64,7 +64,7 @@ function installVoteRecovery({app,db,authorize,checkDiditSession,documentIdentit
    db.prepare('INSERT OR IGNORE INTO authorized_vote_devices(poll_id,identity_hash,voter_pub_key) VALUES (?,?,?)').run(data.scoping_id,verified.hash,data.voter_pub_key);
    const owner=records.votes.find(v=>v.ballot_id===oldID).voter_pub_key_hash;
    db.prepare('INSERT OR IGNORE INTO recovered_vote_devices(poll_id,identity_hash,voter_pub_key,owner_hash,key_label) VALUES (?,?,?,?,?)').run(data.scoping_id,verified.hash,data.voter_pub_key,owner,recoveryDeviceLabel(data.voter_pub_key));
-   return res.json(createRecoveryApproval(data,oldID,user_id,privateKey,undefined,pqKey));
+   return res.json(createRecoveryApproval(data,oldID,user_id,privateKey));
   }catch{return res.status(503).json({error:'Protected recovery lookup is temporarily unavailable'})}
  });
 }

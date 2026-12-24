@@ -4,12 +4,12 @@ const {installVoteRecovery,ownerHash,recoveryDeviceLabel}=require('./voteRecover
 test('fresh biometric invocation authorizes a new key without replacing the original device',async()=>{
  const db=new Database(':memory:');
  db.exec('CREATE TABLE consumed_sessions(session_id TEXT,voter_pub_key TEXT,poll_id TEXT)');
- const original='1'.repeat(64),fresh='2'.repeat(64),participant='3'.repeat(64);
+ const original='1'.repeat(3904),fresh='2'.repeat(3904),participant='3'.repeat(64);
  db.prepare('INSERT INTO consumed_sessions VALUES (?,?,?)').run('enrollment',original,'poll');
  const handlers=new Map();const app={post:(path,fn)=>handlers.set(path,fn)};
  let biometric={status:'Approved',vendor_data:'alice',liveness:{status:'Approved'},face_match:{status:'Approved'}};
  const initial={status:'Approved',vendor_data:'alice',id_verification:{portrait_image:'https://provider.test/portrait'}};
- const key=crypto.generateKeyPairSync('ed25519');
+ const key=crypto.generateKeyPairSync('ml-dsa-65');
  installVoteRecovery({app,db,authorize:()=>true,checkDiditSession:async id=>id==='enrollment'?initial:biometric,
  documentIdentityHash:()=>participant,extractFirebaseUidFromVendorData:d=>d.vendor_data,getObjectStorageClient:async()=>{throw Error('unexpected historical scan')},
  namespace:'test',bucket:'test',relayBaseURL:'https://relay.test',getApiKey:()=> 'test-key',privateKey:key.privateKey,workflowID:'biometric-workflow'});

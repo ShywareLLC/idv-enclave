@@ -6,8 +6,9 @@
 // entry could tie a name to one.
 //
 // v2 is HMAC-SHA256 under a key only this enclave can compute, derived (HKDF)
-// from its Ed25519 signing key -- no new secret to provision, and stable
-// across relaunches because the signing key is. Without that key an entry
+// from its root seed (pqKey.cjs rootSeed) -- the seed of the Ed25519 key it
+// once signed with, kept as HKDF input only, so entries are stable across
+// relaunches and across the move to ML-DSA-65 signatures. Without that key an entry
 // can't be recomputed from a document number. Still one entry per document
 // per poll, so uniqueness on the ledger is unchanged.
 const crypto = require("node:crypto");
@@ -15,10 +16,9 @@ const crypto = require("node:crypto");
 let hmacKey = null;
 let walletKey = null;
 
-/// Called once at startup with the enclave's Ed25519 private key.
-function configureIdentityHash(privateKey) {
-  const key = privateKey instanceof crypto.KeyObject ? privateKey : crypto.createPrivateKey(privateKey);
-  const seed = key.export({ format: "der", type: "pkcs8" }).subarray(-32);
+/// Called once at startup with the enclave's 32-byte root seed.
+function configureIdentityHash(seed) {
+  if (!Buffer.isBuffer(seed) || seed.length !== 32) throw new Error("identity hash: a 32-byte root seed is required");
   hmacKey = Buffer.from(crypto.hkdfSync("sha256", seed, Buffer.alloc(0), Buffer.from("shyware-identity-hash-v2", "utf8"), 32));
   walletKey = Buffer.from(crypto.hkdfSync("sha256", seed, Buffer.alloc(0), Buffer.from("shyware-wallet-identity-hash-v2", "utf8"), 32));
 }

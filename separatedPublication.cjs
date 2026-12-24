@@ -1,5 +1,5 @@
 const crypto = require('node:crypto');
-const { signPq, publicKeyFromHex, voterPqEnrollmentMessage, verifyPq } = require('./pqKey.cjs');
+const pq = require('./pqKey.cjs');
 
 // The device signs the choices too (core ballotrules.VoterDeviceSigMessage /
 // BallotUpdateDeviceSigMessage): "[update:]nonce:poll:" + count, then each
@@ -13,11 +13,11 @@ function deviceSigMessage(type, nonce, pollID, choices) {
 }
 const hex32 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
-const key = value => crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(value, 'hex')]), format: 'der', type: 'spki' });
+const voterKey = value => typeof value === 'string' && pq.PUB_HEX.test(value);
 const fail = message => { throw new Error(message); };
-// /attest answers base64, /identus/attest hex; a 128-hex string is never a
-// valid base64 Ed25519 signature (it decodes to 96 bytes), so both are safe.
-const signatureBytes = value => Buffer.from(String(value || ''), /^[0-9a-f]{128}$/.test(String(value || '')) ? 'hex' : 'base64');
+// /attest answers hex, the tx base64 ([]byte); an ML-DSA-65 signature is 6618
+// hex characters or 4412 base64 ones, so the length tells them apart.
+const signatureBytes = value => Buffer.from(String(value || ''), /^[0-9a-f]{6618}$/.test(String(value || '')) ? 'hex' : 'base64');
 const sameWeight = (existing, weighted, data) => !weighted || existing.weight === data.weight;
 
 function admissionFailureCode(error) {
@@ -27,9 +27,6 @@ function admissionFailureCode(error) {
     'Unsupported submission identifier derivation': 'unsupported_derivation',
     'Invalid voter device signature': 'invalid_device_signature',
     'Invalid enrollment authority signature': 'invalid_enrollment_signature',
-    'Post-quantum voter key required': 'pq_voter_key_required',
-    'Invalid post-quantum voter signature': 'invalid_pq_device_signature',
-    'Invalid post-quantum enrollment signature': 'invalid_pq_enrollment_signature',
     'Invalid choices': 'invalid_choices',
     'Invalid ballot weight': 'invalid_weight',
     'Empty cast': 'empty_cast',
@@ -85,30 +82,18 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
     try {
     const data = envelope.data;
     if (![2, 6].includes(envelope.type) || data?.scoping_id !== poll.poll_id) fail('Unsupported admission envelope');
-    if (!hex32(data.voter_pub_key) || !hex32(data.identity_hash)) fail('Invalid enrollment identity or device key');
+    if (!voterKey(data.voter_pub_key) || !hex32(data.identity_hash)) fail('Invalid enrollment identity or device key');
     if (restricted.has(data.identity_hash)) fail('Participant is restricted by the eligibility authority');
     const nonce = envelope.type === 2 ? data.submission_nonce : data.new_submission_nonce;
     const choices = envelope.type === 2 ? data.choices : data.new_choices;
     if (!hex32(nonce) || !hex32(data.beacon_block_hash) || beacons[String(data.beacon_block_height)] !== data.beacon_block_hash) fail('Invalid nonce or stale ledger beacon');
     if (!['', undefined, 'nonce_only'].includes(data.submission_identifier_derivation)) fail('Unsupported submission identifier derivation');
     const deviceMessage = deviceSigMessage(envelope.type, nonce, poll.poll_id, choices);
-    if (!crypto.verify(null, Buffer.from(deviceMessage), key(data.voter_pub_key), Buffer.from(data.voter_sig || '', 'base64'))) fail('Invalid voter device signature');
+    if (!pq.verify(pq.publicKeyFromHex(data.voter_pub_key), deviceMessage, data.voter_sig)) fail('Invalid voter device signature');
     if (weighted && !(Number.isSafeInteger(data.weight) && data.weight >= 1)) fail('Invalid ballot weight');
     if (!weighted && data.weight !== undefined) fail('Invalid ballot weight');
     const enrollment = enrollmentMessage(data.voter_pub_key, enrollmentScope, data.identity_hash, weighted ? data.weight : undefined);
-    if (!crypto.verify(null, enrollment, authorityPublicKey, signatureBytes(data.idv_attestation_sig))) fail('Invalid enrollment authority signature');
-    // Hybrid voter key: both signatures, each bound by the enclave's own key of the
-    // same kind. Required from options.pqRequiredFrom (unix seconds); before
-    // that, a present ML-DSA-65 signature is still always checked.
-    if (data.voter_pub_key_pq !== undefined || data.voter_sig_pq !== undefined || data.idv_attestation_sig_pq !== undefined) {
-      if (!options.pqPublicKey) fail('Invalid post-quantum enrollment signature');
-      let voterPq;
-      try { voterPq = publicKeyFromHex(data.voter_pub_key_pq); } catch { fail('Invalid post-quantum voter signature'); }
-      if (!verifyPq(options.pqPublicKey, voterPqEnrollmentMessage(data.voter_pub_key, data.voter_pub_key_pq, enrollmentScope, data.identity_hash, weighted ? data.weight : undefined), data.idv_attestation_sig_pq)) fail('Invalid post-quantum enrollment signature');
-      if (!verifyPq(voterPq, deviceMessage, data.voter_sig_pq)) fail('Invalid post-quantum voter signature');
-    } else if (Number.isSafeInteger(options.pqRequiredFrom) && now >= options.pqRequiredFrom) {
-      fail('Post-quantum voter key required');
-    }
+    if (!pq.verify(authorityPublicKey, enrollment, signatureBytes(data.idv_attestation_sig))) fail('Invalid enrollment authority signature');
     if (!Array.isArray(choices) || new Set(choices).size !== choices.length || choices.some(choice => !poll.options.includes(choice)) || (choices.length && poll.voting_method === 'plurality' && choices.length !== 1)) fail('Invalid choices');
     const ballotID = hash(Buffer.concat([Buffer.from(data.beacon_block_hash, 'hex'), Buffer.from(nonce, 'hex')]));
     let owner = hash('partition-migration-auth:' + data.voter_pub_key + ':' + poll.poll_id);
@@ -119,8 +104,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
       if (recovered && target?.voter_pub_key_hash !== owner) owner = recovered.owner_hash;
     }
     if (envelope.type === 6 && data.recovery_authorization) {
-      require('./recoveryAuthorizations.cjs').verifyRecoveryApproval(data, data.recovery_authorization, authorityPublicKey, reconciliationKey, now,
-        { pqPublicKey: options.pqPublicKey, pqRequired: Number.isSafeInteger(options.pqRequiredFrom) && now >= options.pqRequiredFrom, reconcilePqKey: options.reconcilePqKey || null });
+      require('./recoveryAuthorizations.cjs').verifyRecoveryApproval(data, data.recovery_authorization, authorityPublicKey, reconciliationKey, now);
       const previous = ballots.get(data.old_submission_id) || ballots.get(ballotID);
       if (!previous) fail('Recovery target is absent');
       owner = previous.voter_pub_key_hash;
@@ -156,13 +140,11 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
   return release;
 }
 
-// pq: the enclave's ML-DSA-65 key (pqKey.cjs); when given, the release
-// carries both signatures of the hybrid authority.
-function signSeparatedRelease(release, privateKey, pq) {
+// privateKey: the enclave's ML-DSA-65 key (pqKey.cjs), the release authority.
+function signSeparatedRelease(release, privateKey) {
   const data = JSON.stringify(release);
   const message = crypto.createHash('sha256').update('shyvoting-separated-release-v1\0').update(data).digest();
-  const signaturePq = signPq(pq, message);
-  return { type: 12, data: release, signature: crypto.sign(null, message, privateKey).toString('base64'), ...(signaturePq ? { signature_pq: signaturePq } : {}) };
+  return { type: 12, data: release, signature: crypto.sign(null, message, privateKey).toString('base64') };
 }
 
 module.exports = { encodeChoices, deviceSigMessage, enrollmentMessage, buildSeparatedRelease, signSeparatedRelease, admissionFailureCode };

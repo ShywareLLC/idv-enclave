@@ -6,7 +6,7 @@
 // zeros. The record's sequence number and both heads ride in the object's own
 // metadata (opc-meta-chain-seq / -chain-prev / -chain-head), so the bucket
 // alone is enough to recompute the chain. GET /audit-log/head returns the
-// latest head signed with the enclave's Ed25519 key; the TSA witness
+// latest head signed with the enclave's ML-DSA-65 key; the TSA witness
 // (core cmd/tsa-witness, --enclave-head-url) timestamps each new head with a
 // public time-stamp authority and pushes it off the host and out of this
 // cloud account. Editing, deleting or reordering any record written before a
