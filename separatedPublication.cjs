@@ -120,7 +120,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
     }
     if (envelope.type === 6 && data.recovery_authorization) {
       require('./recoveryAuthorizations.cjs').verifyRecoveryApproval(data, data.recovery_authorization, authorityPublicKey, reconciliationKey, now,
-        { pqPublicKey: options.pqPublicKey, pqRequired: Number.isSafeInteger(options.pqRequiredFrom) && now >= options.pqRequiredFrom });
+        { pqPublicKey: options.pqPublicKey, pqRequired: Number.isSafeInteger(options.pqRequiredFrom) && now >= options.pqRequiredFrom, reconcilePqKey: options.reconcilePqKey || null });
       const previous = ballots.get(data.old_submission_id) || ballots.get(ballotID);
       if (!previous) fail('Recovery target is absent');
       owner = previous.voter_pub_key_hash;

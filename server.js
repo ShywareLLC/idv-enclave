@@ -922,6 +922,8 @@ app.post("/verification/attest", async (req, res) => {
 
 // Paired envelopes are checked here privately; only independently sorted lists
 // and the admission authority signature are returned for ledger publication.
+// Thumbprint's RA's ML-DSA-65 partner (optional): named, its half is required.
+const reconciliationPqPublicKey = process.env.RECONCILIATION_PQ_PUBLIC_KEY_HEX ? require("./pqKey.cjs").publicKeyFromHex(process.env.RECONCILIATION_PQ_PUBLIC_KEY_HEX.toLowerCase()) : null;
 const reconciliationPublicKey = process.env.RECONCILIATION_PUBLIC_KEY_HEX ? crypto.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),Buffer.from(process.env.RECONCILIATION_PUBLIC_KEY_HEX,"hex")]),type:"spki",format:"der"}) : null;
 require('./voteRecovery.cjs').installVoteRecovery({app, db,
  authorize: req => Boolean(PUBLICATION_ADMISSION_SECRET) && timingSafeEqual((req.get('authorization') || '').replace(/^Bearer /,''), PUBLICATION_ADMISSION_SECRET),
@@ -952,7 +954,7 @@ app.post("/publication/admit", async (req, res) => {
     // buildSeparatedRelease; Didit is not re-asked by session id, which no
     // longer travels with ballots.
     const { buildSeparatedRelease, signSeparatedRelease } = require("./separatedPublication.cjs");
-    const release = buildSeparatedRelease(snapshot, submissions, crypto.createPublicKey(PUBLIC_KEY_PEM), await beaconResponse.json(), Math.floor(Date.now()/1000), reconciliationPublicKey, db.prepare("SELECT identity_hash,voter_pub_key,owner_hash FROM recovered_vote_devices WHERE poll_id=?").all(poll_id), { ...VOTER_PQ_OPTIONS, ...(await eligibilityOptions(poll_id)) });
+    const release = buildSeparatedRelease(snapshot, submissions, crypto.createPublicKey(PUBLIC_KEY_PEM), await beaconResponse.json(), Math.floor(Date.now()/1000), reconciliationPublicKey, db.prepare("SELECT identity_hash,voter_pub_key,owner_hash FROM recovered_vote_devices WHERE poll_id=?").all(poll_id), { ...VOTER_PQ_OPTIONS, reconcilePqKey: reconciliationPqPublicKey, ...(await eligibilityOptions(poll_id)) });
     return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ, PQ_KEY));
   } catch (error) {
     if (Number.isInteger(error.submissionIndex)) {
@@ -1151,7 +1153,7 @@ async function admitTenantVoting(req, res) {
     const poll = JSON.parse(snapshot.records).poll;
     if (poll?.poll_id !== scoping_id) return res.status(403).json({ error: "Poll scope mismatch" });
     const raKey = tenantReconcileKey(manifest);
-    const release = buildSeparatedRelease(snapshot, submissions, crypto.createPublicKey(PUBLIC_KEY_PEM), beacons, Math.floor(Date.now() / 1000), raKey, [], { enrollmentScope: `${tenant}/voting/${scoping_id}`, ...VOTER_PQ_OPTIONS });
+    const release = buildSeparatedRelease(snapshot, submissions, crypto.createPublicKey(PUBLIC_KEY_PEM), beacons, Math.floor(Date.now() / 1000), raKey, [], { enrollmentScope: `${tenant}/voting/${scoping_id}`, ...VOTER_PQ_OPTIONS, reconcilePqKey: tenantReconcilePqKey(manifest) });
     return res.json(signSeparatedRelease(release, PRIVATE_KEY_OBJ, PQ_KEY));
   } catch (error) {
     if (Number.isInteger(error.submissionIndex)) {
@@ -1166,6 +1168,13 @@ async function admitTenantVoting(req, res) {
 // The tenant RA's co-signing key. It must not be one of the tenant's authority
 // keys (Claim 56: the RA holds no canonical write authority), so a manifest
 // that names the same key for both gets no recovery at all.
+// The RA's ML-DSA-65 partner, or null (manifest deployment.reconcile_authority.public_key_pq_hex).
+function tenantReconcilePqKey(manifest) {
+  const hex = String(manifest?.deployment?.reconcile_authority?.public_key_pq_hex || "").toLowerCase();
+  if (!hex) return null;
+  try { return require("./pqKey.cjs").publicKeyFromHex(hex); } catch { return null; }
+}
+
 function tenantReconcileKey(manifest) {
   const hex = String(manifest?.deployment?.reconcile_authority?.public_key_hex || "").toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(hex)) return null;
@@ -1301,7 +1310,7 @@ app.post("/identus/attest", async (req, res) => {
   let grant = null;
   if (s.core === "voting" && (s.manifest?.governance?.authority_keys || []).length) {
     try {
-      grant = grantFor(req.body.grant, { tenant: s.tenant, scope, authorityKeys: s.manifest.governance.authority_keys, weighted: s.poll?.weighted === true });
+      grant = grantFor(req.body.grant, { tenant: s.tenant, scope, authorityKeys: s.manifest.governance.authority_keys, authorityKeysPq: s.manifest.governance.authority_keys_pq || [], weighted: s.poll?.weighted === true });
     } catch (e) {
       await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: "grant_refused", httpStatus: 403 });
       return res.status(403).json({ error: e.message, code: "grant_refused" });
@@ -1383,7 +1392,7 @@ app.post("/enroll/wallet", async (req, res) => {
       const { grantFor } = require("./tenantGrants.cjs");
       let grant;
       try {
-        grant = grantFor(req.body.grant, { tenant, scope, authorityKeys, weighted: poll?.weighted === true });
+        grant = grantFor(req.body.grant, { tenant, scope, authorityKeys, authorityKeysPq: manifest?.governance?.authority_keys_pq || [], weighted: poll?.weighted === true });
       } catch (e) {
         return res.status(403).json({ error: e.message, code: "grant_refused" });
       }

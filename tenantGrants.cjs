@@ -37,7 +37,10 @@ function signGrant(payload, privateKey) {
 }
 
 // Returns the verified payload, or throws with a reason a member can act on.
-function grantFor(grant, { tenant, scope, authorityKeys, weighted, now = Math.floor(Date.now() / 1000) }) {
+// authorityKeysPq: the keys' ML-DSA-65 partners (manifest
+// governance.authority_keys_pq, by index); a key with a partner signs both
+// halves (signature_pq, base64, over the same digest).
+function grantFor(grant, { tenant, scope, authorityKeys, authorityKeysPq = [], weighted, now = Math.floor(Date.now() / 1000) }) {
   if (!grant || typeof grant !== "object" || !grant.payload || typeof grant.payload !== "object") throw new Error("This poll needs a grant from the tenant");
   const p = grant.payload;
   const key = String(grant.authority_key || "").toLowerCase();
@@ -46,6 +49,13 @@ function grantFor(grant, { tenant, scope, authorityKeys, weighted, now = Math.fl
   let ok = false;
   try { ok = crypto.verify(null, grantDigest(p), edKey(key), Buffer.from(grant.signature, "hex")); } catch { ok = false; }
   if (!ok) throw new Error("Invalid grant signature");
+  const partner = String(authorityKeysPq[authorityKeys.map((k) => String(k).toLowerCase()).indexOf(key)] || "").toLowerCase();
+  if (partner || grant.signature_pq !== undefined) {
+    const pqk = require("./pqKey.cjs");
+    let pqOk = false;
+    try { pqOk = Boolean(partner) && pqk.verifyPq(pqk.publicKeyFromHex(partner), grantDigest(p), String(grant.signature_pq || "")); } catch { pqOk = false; }
+    if (!pqOk) throw new Error("Invalid post-quantum grant signature");
+  }
   if (p.contract !== GRANT_CONTRACT || p.tenant !== tenant || p.scope !== scope) throw new Error("The grant is for a different scope");
   if (!Number.isInteger(p.exp) || p.exp < now || p.exp > now + MAX_GRANT_SECONDS) throw new Error("The grant has expired; ask for a new one");
   if (typeof p.holder_ref !== "string" || !/^[0-9a-f]{64}$/.test(p.holder_ref)) throw new Error("The grant names no holder");
