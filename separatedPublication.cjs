@@ -97,9 +97,9 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
     if (!weighted && data.weight !== undefined) fail('Invalid ballot weight');
     const enrollment = enrollmentMessage(data.voter_pub_key, enrollmentScope, data.identity_hash, weighted ? data.weight : undefined);
     if (!crypto.verify(null, enrollment, authorityPublicKey, signatureBytes(data.idv_attestation_sig))) fail('Invalid enrollment authority signature');
-    // Hybrid voter key: both halves, each bound by the enclave's own key of the
+    // Hybrid voter key: both signatures, each bound by the enclave's own key of the
     // same kind. Required from options.pqRequiredFrom (unix seconds); before
-    // that, a present ML-DSA-65 half is still always checked.
+    // that, a present ML-DSA-65 signature is still always checked.
     if (data.voter_pub_key_pq !== undefined || data.voter_sig_pq !== undefined || data.idv_attestation_sig_pq !== undefined) {
       if (!options.pqPublicKey) fail('Invalid post-quantum enrollment signature');
       let voterPq;
@@ -157,7 +157,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
 }
 
 // pq: the enclave's ML-DSA-65 key (pqKey.cjs); when given, the release
-// carries both halves of the hybrid authority signature.
+// carries both signatures of the hybrid authority.
 function signSeparatedRelease(release, privateKey, pq) {
   const data = JSON.stringify(release);
   const message = crypto.createHash('sha256').update('shyvoting-separated-release-v1\0').update(data).digest();

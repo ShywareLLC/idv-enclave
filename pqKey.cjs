@@ -1,7 +1,7 @@
 // pqKey.cjs -- the enclave's post-quantum signing key: ML-DSA-65 (FIPS 204),
 // generated once on first boot, never transmitted, kept next to the Ed25519
 // key. It signs the same release messages as the Ed25519 key (a hybrid
-// signature: the chain requires both halves once configured; core
+// signature: the chain requires both signatures once configured; core
 // protocol/pqsig). Needs Node 24+ (OpenSSL 3.5); on an older runtime this
 // returns null and releases stay Ed25519-only.
 "use strict";
@@ -35,7 +35,7 @@ function loadOrGenerate(keyDir, log = console.log, file = "enclave_mldsa65.pem")
   return { privateKey, publicKey, publicKeyHex: rawPublicHex(publicKey) };
 }
 
-/** The ML-DSA-65 half over `message`, base64 (Go []byte JSON), or undefined without a key. */
+/** The ML-DSA-65 signature over `message`, base64 (Go []byte JSON), or undefined without a key. */
 function signPq(pq, message) {
   return pq ? crypto.sign(null, message, pq.privateKey).toString("base64") : undefined;
 }

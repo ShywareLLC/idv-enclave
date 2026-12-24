@@ -130,10 +130,10 @@ require("./identityHash.cjs").configureIdentityHash(PRIVATE_KEY_OBJ);
 const PUBLIC_KEY_HEX = PUBLIC_KEY_OBJ.export({ type: "spki", format: "der" })
   .subarray(-32)
   .toString("hex");
-// The ML-DSA-65 half of the release authority (pqKey.cjs); null on a Node
+// The ML-DSA-65 key of the release authority (pqKey.cjs); null on a Node
 // without ML-DSA, and releases are then Ed25519-only.
 const PQ_KEY = require("./pqKey.cjs").loadOrGenerate(KEY_DIR);
-// Hybrid voter keys (pqKey.cjs): a present ML-DSA-65 half is always checked;
+// Hybrid voter keys (pqKey.cjs): a present ML-DSA-65 signature is always checked;
 // VOTER_PQ_REQUIRED_FROM (unix seconds) makes it required for casts and
 // device updates from then on.
 const VOTER_PQ_OPTIONS = { pqPublicKey: PQ_KEY ? PQ_KEY.publicKey : null,
@@ -373,7 +373,7 @@ app.get("/pubkey", (_req, res) => {
   res.json({ publicKeyHex: PUBLIC_KEY_HEX, publicKeyPem: PUBLIC_KEY_PEM, ...(PQ_KEY ? { releasePqPublicKeyHex: PQ_KEY.publicKeyHex } : {}) });
 });
 
-// Returns the poll-creation signing key's public half -- this is what an
+// Returns the poll-creation signing key's public key -- this is what an
 // operator configures as --operator-pubkey-pem-file on shyvoting-abci. Not
 // secret, same reasoning as /pubkey above.
 app.get("/poll-pubkey", (_req, res) => {
@@ -927,7 +927,7 @@ app.post("/verification/attest", async (req, res) => {
 
 // Paired envelopes are checked here privately; only independently sorted lists
 // and the admission authority signature are returned for ledger publication.
-// Thumbprint's RA's ML-DSA-65 partner (optional): named, its half is required.
+// Thumbprint's RA's ML-DSA-65 partner (optional): named, its signature is required.
 const reconciliationPqPublicKey = process.env.RECONCILIATION_PQ_PUBLIC_KEY_HEX ? require("./pqKey.cjs").publicKeyFromHex(process.env.RECONCILIATION_PQ_PUBLIC_KEY_HEX.toLowerCase()) : null;
 const reconciliationPublicKey = process.env.RECONCILIATION_PUBLIC_KEY_HEX ? crypto.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),Buffer.from(process.env.RECONCILIATION_PUBLIC_KEY_HEX,"hex")]),type:"spki",format:"der"}) : null;
 require('./voteRecovery.cjs').installVoteRecovery({app, db,
@@ -1330,20 +1330,20 @@ app.post("/identus/attest", async (req, res) => {
   const digest = require("./separatedPublication.cjs").enrollmentMessage(voter_pub_key, s.signedScope, identityHash, weight);
   const signature = crypto.sign(null, digest, PRIVATE_KEY_OBJ);
   // As for /attest: the record says a key was signed for this tenant's scope, not whose.
-  // A hybrid key's ML-DSA-65 half is bound as on /attest (the device MACed its hash).
+  // A hybrid pair's ML-DSA-65 key is bound as on /attest (the device MACed its hash).
   const pqSig = require("./pqKey.cjs").attestVoterPq(PQ_KEY, { voterPubKey: voter_pub_key, voterPubKeyPq: voter_pub_key_pq, scope: s.signedScope, identityHash, weight });
   await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: "signed", httpStatus: 200 });
   return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, signed_scope: s.signedScope, ...(weight === undefined ? {} : { weight }), ...(pqSig ? { idv_attestation_sig_pq: pqSig } : {}) });
 });
 
 // POST /recovery/tenant/authorize -- a tenant poll's recovery update, after an
-// erase lost the key that owns a ballot. The identity half, as for Thumbprint
+// erase lost the key that owns a ballot. The identity approval, as for Thumbprint
 // (voteRecovery.cjs): the device proves its Didit enrollment for this tenant
 // with its new key, and the enclave checks that the person's identity_hash for
 // this poll is a participant and that old_submission_id is a live ballot. It
 // can't tell whose ballot that is: the tenant's reconciling authority (its
 // manifest's deployment.reconcile_authority.public_key_hex, kept apart from
-// the tenant authority that opens polls) holds that linkage and adds the reconciliation half only
+// the tenant authority that opens polls) holds that linkage and adds the reconciliation co-signature only
 // if old_submission_id is this identity_hash's. Valid 180 s, bound to the old
 // id, the new nonce and the new choices.
 app.post("/recovery/tenant/authorize", async (req, res) => {

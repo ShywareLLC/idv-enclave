@@ -96,8 +96,8 @@ test('a weighted poll binds the grant weight exactly as the gate verifies it; th
   assert.throws(() => enrollWallet(req('dao/recovery/other'), privateKey, now), /Invalid scope/);
 });
 
-// A hybrid device key: the wallet signs the hash of its ML-DSA-65 half, and
-// the enclave binds both halves with its own ML-DSA-65 key, the enrollment
+// A hybrid device key: the wallet signs the hash of its ML-DSA-65 key, and
+// the enclave binds both keys with its own ML-DSA-65 key, the enrollment
 // admission checks (separatedPublication.cjs) whatever the provider.
 test('a hybrid device key gets the post-quantum enrollment signature too', () => {
   const pqKey = require('./pqKey.cjs');
@@ -113,7 +113,7 @@ test('a hybrid device key gets the post-quantum enrollment signature too', () =>
     wallet_sig: w.sign(walletEnrollmentMessage(scope, device, now, devicePq)) };
   const out = enrollWallet(request, privateKey, now, { pqKey: enclavePq });
   assert.ok(pqKey.verifyPq(enclavePq.publicKey, pqKey.voterPqEnrollmentMessage(device, devicePq, scope, out.identity_hash), out.idv_attestation_sig_pq));
-  // The wallet signed the Ed25519-only message: the PQ half can't be added.
+  // The wallet signed the Ed25519-only message: the PQ signature can't be added.
   assert.throws(() => enrollWallet({ ...request, wallet_sig: w.sign(walletEnrollmentMessage(scope, device, now)) }, privateKey, now, { pqKey: enclavePq }), /did not sign/);
   const swapped = pqKey.rawPublicHex(crypto.generateKeyPairSync('ml-dsa-65').publicKey);
   assert.throws(() => enrollWallet({ ...request, device_pub_key_pq: swapped }, privateKey, now, { pqKey: enclavePq }), /did not sign/);

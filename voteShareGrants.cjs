@@ -150,7 +150,7 @@ function delegateRequestMessage(userId, deviceId, expiresAt, timestamp) {
 const MAX_DELEGATION_MS = 65 * 60 * 1000;
 
 /// The ballot request the device MACs (no session id anywhere).
-// A hybrid key's request also MACs the hash of its ML-DSA-65 half, so the
+// A hybrid key's request also MACs the hash of its ML-DSA-65 key, so the
 // post-quantum key can't be swapped on the way in.
 function ballotKeyRequestMessage(userId, deviceId, voterPubKeyHex, pollId, timestamp, voterPubKeyPqHex) {
   return ["shyware-ballot-key-request-v1", userId, deviceId, voterPubKeyHex, pollId, timestamp,

@@ -106,7 +106,7 @@ test('device signatures cover the choices in the same encoding as core ballotrul
  assert.equal(deviceSigMessage(6, 'n2', 'poll', ['a|b', 'été']), 'update:n2:poll:2|3:a|b|5:été');
 });
 
-test('hybrid voter keys: both halves checked, bound by the enclave, required from the activation time, and never released',()=>{
+test('hybrid voter keys: both signatures checked, bound by the enclave, required from the activation time, and never released',()=>{
  const {voterPqEnrollmentMessage,rawPublicHex}=require('./pqKey.cjs');
  const enclavePq=crypto.generateKeyPairSync('ml-dsa-65'),voterPq=crypto.generateKeyPairSync('ml-dsa-65');
  const pqPub=rawPublicHex(voterPq.publicKey);
@@ -125,7 +125,7 @@ test('hybrid voter keys: both halves checked, bound by the enclave, required fro
  for(const field of ['voter_pub_key_pq','voter_sig_pq','idv_attestation_sig_pq',pqPub.slice(0,64)])assert.equal(wire.includes(field),false,field);
  const changed=b(snapshot(first.ballots,first.participants),[hybrid(6,['no'],'d'.repeat(64),first.ballots[0].ballot_id)]);
  assert.deepEqual(changed.ballots[0].choices,['no']);
- // A forged ML-DSA half (another key) fails, whichever half it is.
+ // A forged signature (another key) fails, Ed25519 or ML-DSA-65.
  const stranger=crypto.generateKeyPairSync('ml-dsa-65').privateKey;
  assert.throws(()=>b(snapshot(),[hybrid(2,['yes'],'a'.repeat(64),undefined,{voterKey:stranger})]),/post-quantum voter signature/);
  assert.throws(()=>b(snapshot(),[hybrid(2,['yes'],'a'.repeat(64),undefined,{enclaveKey:stranger})]),/post-quantum enrollment signature/);
@@ -135,7 +135,7 @@ test('hybrid voter keys: both halves checked, bound by the enclave, required fro
  // Ed25519-only: accepted before the activation time, refused from it.
  assert.equal(b(snapshot(),[input(2,['yes'])],49).ballots.length,1);
  assert.throws(()=>b(snapshot(),[input(2,['yes'])],100),/Post-quantum voter key required/);
- // Without an enclave ML-DSA key, a PQ half can't be checked, so it is refused rather than ignored.
+ // Without an enclave ML-DSA key, a PQ signature can't be checked, so it is refused rather than ignored.
  assert.throws(()=>buildSeparatedRelease(snapshot(),[hybrid(2,['yes'],'a'.repeat(64))],authority.publicKey,{'1':beacon},100),/post-quantum enrollment/);
 });
 

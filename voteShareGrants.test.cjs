@@ -179,7 +179,7 @@ test("without a scope policy, slash scopes are refused and polls still attest", 
   assert.equal((await call("/attest", attestBody(enrolled, "POLL-1"))).status, 200);
 });
 
-test("a hybrid ballot key: the MAC covers the ML-DSA-65 half and the enclave binds both keys with its own ML-DSA-65 key", async () => {
+test("a hybrid ballot key: the MAC covers the ML-DSA-65 key and the enclave binds both keys with its own ML-DSA-65 key", async () => {
   const { rawPublicHex, voterPqEnrollmentMessage } = require("./pqKey.cjs");
   const enclavePq = crypto.generateKeyPairSync("ml-dsa-65");
   const { call } = setup({ pqKey: enclavePq });
@@ -193,7 +193,7 @@ test("a hybrid ballot key: the MAC covers the ML-DSA-65 half and the enclave bin
   const ok = await call("/attest", ballot());
   assert.equal(ok.status, 200);
   const ed = crypto.createHash("sha256").update(devicePub + "poll-1" + ok.body.identity_hash).digest();
-  assert.equal(crypto.verify(null, ed, enclave.publicKey, Buffer.from(ok.body.idv_attestation_sig, "hex")), true, "the Ed25519 half is unchanged");
+  assert.equal(crypto.verify(null, ed, enclave.publicKey, Buffer.from(ok.body.idv_attestation_sig, "hex")), true, "the Ed25519 signature is unchanged");
   assert.equal(crypto.verify(null, voterPqEnrollmentMessage(devicePub, pq, "poll-1", ok.body.identity_hash), enclavePq.publicKey,
     Buffer.from(ok.body.idv_attestation_sig_pq, "base64")), true);
   const other = rawPublicHex(crypto.generateKeyPairSync("ml-dsa-65").publicKey);

@@ -65,9 +65,9 @@ test("a challenge answers only its own tenant, scope and key, once, and expires"
   assert.equal(store.get(req), null);
 });
 
-// A hybrid key: the device MACs the hash of its ML-DSA-65 half, so the
+// A hybrid key: the device MACs the hash of its ML-DSA-65 key, so the
 // post-quantum key can't be swapped (or added) on the way in.
-test("a hybrid key's ML-DSA-65 half is part of the device proof", () => {
+test("a hybrid pair's ML-DSA-65 key is part of the device proof", () => {
   const db = dbWith("bigglom:u1");
   const pq = require("./pqKey.cjs").rawPublicHex(crypto.generateKeyPairSync("ml-dsa-65").publicKey);
   const timestamp = new Date(NOW).toISOString();

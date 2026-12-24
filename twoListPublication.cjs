@@ -112,7 +112,7 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
   };
 }
 
-// pq: the enclave's ML-DSA-65 key (pqKey.cjs); when given, both halves.
+// pq: the enclave's ML-DSA-65 key (pqKey.cjs); when given, both signatures.
 function signTwoListRelease(core, release, privateKey, pq) {
   const spec = DOMAINS[core] || fail('Unsupported core');
   const data = JSON.stringify(release);

@@ -50,7 +50,7 @@ test('a weight change with the same choices is an update, not a no-op',()=>{
  assert.equal(resend.ballots.length,1);assert.equal(resend.ballots[0].weight,4);
 });
 
-test('after an erase, a new key updates the old ballot only with both recovery halves',()=>{
+test('after an erase, a new key updates the old ballot only with both recovery approvals',()=>{
  const cast=build(state(poll(false),[],[]),[envelope(2,first,'a'.repeat(64),['yes'])]);
  const old=cast.ballots[0];
  const snap=state(poll(false),cast.ballots,cast.participants);

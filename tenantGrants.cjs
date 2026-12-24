@@ -38,8 +38,8 @@ function signGrant(payload, privateKey) {
 
 // Returns the verified payload, or throws with a reason a member can act on.
 // authorityKeysPq: the keys' ML-DSA-65 partners (manifest
-// governance.authority_keys_pq, by index); a key with a partner signs both
-// halves (signature_pq, base64, over the same digest).
+// governance.authority_keys_pq, by index); a key with a partner signs with both
+// keys (signature_pq, base64, over the same digest).
 function grantFor(grant, { tenant, scope, authorityKeys, authorityKeysPq = [], weighted, now = Math.floor(Date.now() / 1000) }) {
   if (!grant || typeof grant !== "object" || !grant.payload || typeof grant.payload !== "object") throw new Error("This poll needs a grant from the tenant");
   const p = grant.payload;

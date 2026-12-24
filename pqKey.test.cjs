@@ -20,7 +20,7 @@ test("the ML-DSA-65 key is made once and kept", { skip: !pq.supported() && "Node
   assert.equal((fs.statSync(path.join(dir, "enclave_mldsa65.pem")).mode & 0o777), 0o600);
 });
 
-test("releases carry both halves over the same message", { skip: !pq.supported() && "Node without ML-DSA" }, () => {
+test("releases carry both signatures over the same message", { skip: !pq.supported() && "Node without ML-DSA" }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pq-"));
   const key = pq.loadOrGenerate(dir, () => {});
   const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");

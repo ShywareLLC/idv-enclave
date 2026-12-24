@@ -16,7 +16,7 @@ const { keccak_256 } = require('@noble/hashes/sha3.js');
 const MAX_AGE_SECONDS = 600;
 const hex32 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 
-// A hybrid device key's ML-DSA-65 half (hex) adds its SHA-256 on a last
+// A hybrid device pair's ML-DSA-65 key (hex) adds its SHA-256 on a last
 // line, so the wallet signs it too and it can't be swapped on the way in.
 function walletEnrollmentMessage(scope, devicePubKey, issuedAt, devicePubKeyPq) {
   return `Shyware enrollment\nscope: ${scope}\ndevice: ${devicePubKey}\nissued: ${issuedAt}`
