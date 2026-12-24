@@ -95,3 +95,30 @@ test('a weighted poll binds the grant weight exactly as the gate verifies it; th
   assert.notEqual(holder.identity_hash, weighted.identity_hash);
   assert.throws(() => enrollWallet(req('dao/recovery/other'), privateKey, now), /Invalid scope/);
 });
+
+// A hybrid device key: the wallet signs the hash of its ML-DSA-65 half, and
+// the enclave binds both halves with its own ML-DSA-65 key, the enrollment
+// admission checks (separatedPublication.cjs) whatever the provider.
+test('a hybrid device key gets the post-quantum enrollment signature too', () => {
+  const pqKey = require('./pqKey.cjs');
+  const { privateKey } = crypto.generateKeyPairSync('ed25519');
+  configureIdentityHash(privateKey);
+  const enclavePq = crypto.generateKeyPairSync('ml-dsa-65');
+  const w = wallet();
+  const device = crypto.randomBytes(32).toString('hex');
+  const devicePq = pqKey.rawPublicHex(crypto.generateKeyPairSync('ml-dsa-65').publicKey);
+  const scope = 'bigglom/voting/p1';
+  const now = 1_800_000_000;
+  const request = { scope, device_pub_key: device, device_pub_key_pq: devicePq, wallet_address: w.address, issued_at: now,
+    wallet_sig: w.sign(walletEnrollmentMessage(scope, device, now, devicePq)) };
+  const out = enrollWallet(request, privateKey, now, { pqKey: enclavePq });
+  assert.ok(pqKey.verifyPq(enclavePq.publicKey, pqKey.voterPqEnrollmentMessage(device, devicePq, scope, out.identity_hash), out.idv_attestation_sig_pq));
+  // The wallet signed the Ed25519-only message: the PQ half can't be added.
+  assert.throws(() => enrollWallet({ ...request, wallet_sig: w.sign(walletEnrollmentMessage(scope, device, now)) }, privateKey, now, { pqKey: enclavePq }), /did not sign/);
+  const swapped = pqKey.rawPublicHex(crypto.generateKeyPairSync('ml-dsa-65').publicKey);
+  assert.throws(() => enrollWallet({ ...request, device_pub_key_pq: swapped }, privateKey, now, { pqKey: enclavePq }), /did not sign/);
+  assert.throws(() => enrollWallet({ ...request, device_pub_key_pq: 'ab' }, privateKey, now), /post-quantum/);
+  // Ed25519-only enrollments are unchanged: no PQ signature.
+  const plain = enrollWallet({ scope, device_pub_key: device, wallet_address: w.address, issued_at: now, wallet_sig: w.sign(walletEnrollmentMessage(scope, device, now)) }, privateKey, now, { pqKey: enclavePq });
+  assert.equal(plain.idv_attestation_sig_pq, undefined);
+});

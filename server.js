@@ -1262,7 +1262,8 @@ app.post("/identus/attest", async (req, res) => {
   const timestamp = new Date().toISOString();
   const s = await identusScope(req.body);
   if (s.error) return res.status(s.status).json({ error: s.error, ...(s.code ? { code: s.code } : {}) });
-  const { scope, voter_pub_key, presentation_id } = req.body;
+  const { scope, voter_pub_key, voter_pub_key_pq, presentation_id } = req.body;
+  if (voter_pub_key_pq !== undefined && !require("./pqKey.cjs").PQ_PUB_HEX.test(voter_pub_key_pq)) return res.status(400).json({ error: "voter_pub_key_pq must be a 1952-byte ML-DSA-65 key in hex" });
   if (typeof presentation_id !== "string" || !/^[0-9a-f-]{36}$/.test(presentation_id)) return res.status(400).json({ error: "presentation_id is required" });
   const { tenantDevice, credentialIsTheirs } = require("./identusAdmission.cjs");
   // The device: Didit-enrolled under this tenant's Didit application.
@@ -1315,8 +1316,10 @@ app.post("/identus/attest", async (req, res) => {
   const digest = require("./separatedPublication.cjs").enrollmentMessage(voter_pub_key, s.signedScope, identityHash, weight);
   const signature = crypto.sign(null, digest, PRIVATE_KEY_OBJ);
   // As for /attest: the record says a key was signed for this tenant's scope, not whose.
+  // A hybrid key's ML-DSA-65 half is bound as on /attest (the device MACed its hash).
+  const pqSig = require("./pqKey.cjs").attestVoterPq(PQ_KEY, { voterPubKey: voter_pub_key, voterPubKeyPq: voter_pub_key_pq, scope: s.signedScope, identityHash, weight });
   await logAttestRequest({ timestamp, path: "identus", tenant: s.tenant, outcome: "signed", httpStatus: 200 });
-  return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, signed_scope: s.signedScope, ...(weight === undefined ? {} : { weight }) });
+  return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, signed_scope: s.signedScope, ...(weight === undefined ? {} : { weight }), ...(pqSig ? { idv_attestation_sig_pq: pqSig } : {}) });
 });
 
 // POST /recovery/tenant/authorize -- a tenant poll's recovery update, after an
@@ -1392,7 +1395,7 @@ app.post("/enroll/wallet", async (req, res) => {
     }
   }
   try {
-    return res.json(wallet.enrollWallet(req.body, PRIVATE_KEY_OBJ, undefined, { weight }));
+    return res.json(wallet.enrollWallet(req.body, PRIVATE_KEY_OBJ, undefined, { weight, pqKey: PQ_KEY }));
   } catch (error) {
     return res.status(403).json({ error: error.message });
   }

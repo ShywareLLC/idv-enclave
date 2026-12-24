@@ -24,14 +24,15 @@ const g = require("./voteShareGrants.cjs");
 const { identityHashOf } = require("./identityHash.cjs");
 
 function tenantDevice(db, tenant, body, nowMs = Date.now()) {
-  const { user_id, device_id, voter_pub_key, scope, timestamp, mac, identity_key } = body || {};
+  const { user_id, device_id, voter_pub_key, voter_pub_key_pq, scope, timestamp, mac, identity_key } = body || {};
+  if (voter_pub_key_pq !== undefined && !require("./pqKey.cjs").PQ_PUB_HEX.test(voter_pub_key_pq)) return null;
   if (typeof user_id !== "string" || !g.UID.test(user_id) || !user_id.startsWith(`${tenant}:`)) return null;
   if (typeof device_id !== "string" || !g.DEVICE_ID.test(device_id) || typeof mac !== "string" || !g.MAC_HEX.test(mac)) return null;
   if (typeof identity_key !== "string" || !g.PUB_HEX.test(identity_key) || typeof voter_pub_key !== "string" || !g.PUB_HEX.test(voter_pub_key)) return null;
   if (typeof scope !== "string" || typeof timestamp !== "string") return null;
   const at = Date.parse(timestamp);
   if (!Number.isFinite(at) || Math.abs(nowMs - at) > g.MAX_SKEW_MS) return null;
-  const device = g.provenDevice(db, user_id, device_id, g.ballotKeyRequestMessage(user_id, device_id, voter_pub_key, scope, timestamp).split("\n"), mac, nowMs);
+  const device = g.provenDevice(db, user_id, device_id, g.ballotKeyRequestMessage(user_id, device_id, voter_pub_key, scope, timestamp, voter_pub_key_pq).split("\n"), mac, nowMs);
   if (!device?.document_ct) return null;
   try { return g.openDocument(identity_key, device.document_ct); } catch { return null; }
 }

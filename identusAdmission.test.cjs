@@ -64,3 +64,18 @@ test("a challenge answers only its own tenant, scope and key, once, and expires"
   clock += CHALLENGE_TTL_MS + 1;
   assert.equal(store.get(req), null);
 });
+
+// A hybrid key: the device MACs the hash of its ML-DSA-65 half, so the
+// post-quantum key can't be swapped (or added) on the way in.
+test("a hybrid key's ML-DSA-65 half is part of the device proof", () => {
+  const db = dbWith("bigglom:u1");
+  const pq = require("./pqKey.cjs").rawPublicHex(crypto.generateKeyPairSync("ml-dsa-65").publicKey);
+  const timestamp = new Date(NOW).toISOString();
+  const mac = g.hmacHex(SECRET, g.ballotKeyRequestMessage("bigglom:u1", DEVICE, PUB, SCOPE, timestamp, pq));
+  const hybrid = { user_id: "bigglom:u1", device_id: DEVICE, voter_pub_key: PUB, voter_pub_key_pq: pq, scope: SCOPE, timestamp, mac, identity_key: IDKEY };
+  assert.equal(tenantDevice(db, "bigglom", hybrid, NOW), "P:USA:X123");
+  const swapped = require("./pqKey.cjs").rawPublicHex(crypto.generateKeyPairSync("ml-dsa-65").publicKey);
+  assert.equal(tenantDevice(db, "bigglom", { ...hybrid, voter_pub_key_pq: swapped }, NOW), null);
+  assert.equal(tenantDevice(db, "bigglom", { ...body("bigglom:u1"), voter_pub_key_pq: pq }, NOW), null, "added after the MAC");
+  assert.equal(tenantDevice(db, "bigglom", { ...hybrid, voter_pub_key_pq: "ab" }, NOW), null);
+});
