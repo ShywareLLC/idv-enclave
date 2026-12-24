@@ -41,3 +41,13 @@ test("without a post-quantum key a release is Ed25519-only, as before", () => {
   assert.equal(signed.signature_pq, undefined);
   assert.deepEqual(Object.keys(signed).sort(), ["data", "signature", "type"]);
 });
+
+test("each role has its own ML-DSA-65 key (release authority, poll operator)", { skip: !pq.supported() && "Node without ML-DSA" }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pq-"));
+  const release = pq.loadOrGenerate(dir, () => {});
+  const poll = pq.loadOrGenerate(dir, () => {}, "poll_mldsa65.pem");
+  assert.notEqual(release.publicKeyHex, poll.publicKeyHex);
+  assert.equal(pq.loadOrGenerate(dir, () => {}, "poll_mldsa65.pem").publicKeyHex, poll.publicKeyHex);
+  const msg = Buffer.from("shyware-poll-delete:v1:p", "utf8");
+  assert.ok(crypto.verify(null, msg, rawToKey(poll.publicKeyHex), Buffer.from(pq.signPq(poll, msg), "base64")));
+});

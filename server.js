@@ -164,6 +164,11 @@ function loadOrGenerateRSAKeypair() {
 
 const { privateKey: POLL_PRIVATE_KEY_PEM, publicKey: POLL_PUBLIC_KEY_PEM } = loadOrGenerateRSAKeypair();
 const POLL_PRIVATE_KEY_OBJ = crypto.createPrivateKey(POLL_PRIVATE_KEY_PEM);
+// The poll operator key's ML-DSA-65 partner (its own key, not the release
+// authority's): every /sign-poll-* answer also carries signature_pq over the
+// same message, which the chain requires from --operator-pq-from-height.
+const POLL_PQ_KEY = require("./pqKey.cjs").loadOrGenerate(KEY_DIR, console.log, "poll_mldsa65.pem");
+const pollSignaturePq = (message) => require("./pqKey.cjs").signPq(POLL_PQ_KEY, Buffer.from(message, "utf8"));
 
 // -- Local one-time-use tracking (defense-in-depth only) --------------------
 // The AUTHORITATIVE enforcement against session replay belongs on-chain
@@ -372,7 +377,7 @@ app.get("/pubkey", (_req, res) => {
 // operator configures as --operator-pubkey-pem-file on shyvoting-abci. Not
 // secret, same reasoning as /pubkey above.
 app.get("/poll-pubkey", (_req, res) => {
-  res.json({ publicKeyPem: POLL_PUBLIC_KEY_PEM });
+  res.json({ publicKeyPem: POLL_PUBLIC_KEY_PEM, ...(POLL_PQ_KEY ? { publicKeyPqHex: POLL_PQ_KEY.publicKeyHex } : {}) });
 });
 
 // The verifier supplies a fresh challenge. REPORT_DATA binds that challenge,
@@ -584,7 +589,7 @@ app.post("/sign-poll-create", async (req, res) => {
       saltLength: crypto.constants.RSA_PSS_SALTLEN_DIGEST
     });
     await logPollCreateRequest({ timestamp, caller, poll_id, question, outcome: "signed", httpStatus: 200 });
-    res.json({ signature: signature.toString("base64") });
+    res.json({ signature: signature.toString("base64"), ...(POLL_PQ_KEY ? { signature_pq: pollSignaturePq(message) } : {}) });
   } catch (err) {
     console.error("sign-poll-create error:", err.message);
     await logPollCreateRequest({
@@ -632,7 +637,7 @@ function pollLifecycleRoute(action, message) {
         saltLength: crypto.constants.RSA_PSS_SALTLEN_DIGEST
       });
       await logPollCreateRequest({ timestamp, caller, poll_id: body.poll_id, action, outcome: "signed", httpStatus: 200 });
-      res.json({ signature: signature.toString("base64") });
+      res.json({ signature: signature.toString("base64"), ...(POLL_PQ_KEY ? { signature_pq: pollSignaturePq(msg) } : {}) });
     } catch (err) {
       console.error(`sign-poll-${action} error:`, err.message);
       res.status(500).json({ error: "internal error" });

@@ -18,16 +18,18 @@ function rawPublicHex(publicKey) {
   return Buffer.from(publicKey.export({ format: "jwk" }).pub, "base64url").toString("hex");
 }
 
-function loadOrGenerate(keyDir, log = console.log) {
+// file: one key per role. enclave_mldsa65.pem is the release authority's;
+// poll_mldsa65.pem is the poll operator's partner to its RSA key.
+function loadOrGenerate(keyDir, log = console.log, file = "enclave_mldsa65.pem") {
   if (!supported()) { log("ML-DSA-65 unavailable on this Node runtime: releases stay Ed25519-only."); return null; }
-  const priv = path.join(keyDir, "enclave_mldsa65.pem");
+  const priv = path.join(keyDir, file);
   let privateKey;
   if (fs.existsSync(priv)) privateKey = crypto.createPrivateKey(fs.readFileSync(priv, "utf8"));
   else {
     ({ privateKey } = crypto.generateKeyPairSync("ml-dsa-65"));
     fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(priv, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
-    log("Generated the enclave's ML-DSA-65 signing key -- this only happens once, ever.");
+    log(`Generated the enclave's ML-DSA-65 key ${file} -- this only happens once, ever.`);
   }
   const publicKey = crypto.createPublicKey(privateKey);
   return { privateKey, publicKey, publicKeyHex: rawPublicHex(publicKey) };
