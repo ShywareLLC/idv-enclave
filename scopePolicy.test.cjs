@@ -37,3 +37,12 @@ test("via wallet: only wallet tenants, for their working scopes and the holder s
   assert.ok(!scopeAllowed("wallet", "voting", "p1", "didit"));
   assert.ok(!scopeAllowed("wallet", "voting", "p1", "identus"));
 });
+
+test("wire notes: the receive-address scope on every path, and no other notes scope", () => {
+  assert.ok(scopeAllowed("didit", "notes", "receive"));
+  assert.ok(scopeAllowed("identus", "notes", "receive", "identus"));
+  assert.ok(scopeAllowed("wallet", "notes", "receive", "wallet"));
+  assert.ok(!scopeAllowed("didit", "notes", "usd"));
+  assert.ok(!scopeAllowed("identus", "notes", "receive"), "Didit never attests an Identus tenant's working scope");
+  assert.ok(!scopeAllowed("wallet", "notes", "usd", "wallet"));
+});

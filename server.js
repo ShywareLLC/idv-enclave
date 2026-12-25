@@ -1057,6 +1057,7 @@ async function admitTwoList(req, res) {
   const { ledger, tenant, core, scoping_id, submissions } = req.body || {};
   const rpc = TWO_LIST_LEDGERS[ledger];
   if (core === "voting") return admitTenantVoting(req, res);
+  if (core === "notes") return admitNotes(req, res);
   const { DOMAINS, buildTwoListRelease, signTwoListRelease, admissionFailureCode } = require("./twoListPublication.cjs");
   if (!rpc || !TENANT_ID.test(String(tenant)) || !DOMAINS[core] || typeof scoping_id !== "string" || !scoping_id || !Array.isArray(submissions)) return res.status(400).json({ error: "Invalid admission request" });
   try {
@@ -1073,6 +1074,57 @@ async function admitTwoList(req, res) {
     return res.status(error.notFound ? 404 : 503).json({ error: "Publication admission unavailable" });
   }
 }
+
+// -- Wire notes (notesPublication.cjs; core domain/state/shynotes) ----------
+// The holder seal and holder-hash keys come from the root seed, so addresses
+// and List 2 entries stay valid across restarts and the parallel-unit swap.
+const NOTES = require("./notesPublication.cjs");
+const NOTES_CTX = { keys: NOTES.notesKeys(ROOT_SEED), publicKey: PUBLIC_KEY_OBJ, privateKey: PRIVATE_KEY_OBJ };
+
+// One asset's notes: the scope is the asset id; the gate reads the records,
+// the pending issuances, recent block hashes and the tenant's authority keys
+// from the ledger itself.
+async function admitNotes(req, res) {
+  const { ledger, tenant, scoping_id, submissions } = req.body || {};
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  if (!rpc || !TENANT_ID.test(String(tenant)) || typeof scoping_id !== "string" || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(scoping_id) || !Array.isArray(submissions)) return res.status(400).json({ error: "Invalid admission request" });
+  try {
+    const [snapshot, issuances, beacons, manifest] = await Promise.all([
+      ledgerQuery(rpc, `/${tenant}/notes/records/${scoping_id}`), ledgerQuery(rpc, `/${tenant}/notes/issuances/${scoping_id}`), ledgerBeacons(rpc), tenantManifest(ledger, tenant)]);
+    const release = NOTES.buildNotesRelease({ tenant, asset_id: scoping_id, snapshot, issuances, envelopes: submissions,
+      authorityKeys: manifest?.governance?.authority_keys || [], beacons }, NOTES_CTX);
+    return res.json(NOTES.signNotesRelease(release, PRIVATE_KEY_OBJ));
+  } catch (error) {
+    if (Number.isInteger(error.submissionIndex)) {
+      const code = NOTES.admissionFailureCode(error);
+      console.warn("Notes admission rejected: " + code);
+      return res.status(403).json({ error: "Publication admission rejected", reason: code, submission_index: error.submissionIndex });
+    }
+    return res.status(error.notFound ? 404 : 503).json({ error: "Publication admission unavailable" });
+  }
+}
+
+// POST /notes/address {ledger, tenant, kem_pub, spend_pub, identity_hash,
+// idv_attestation_sig, proof}: a reusable receive address for a tenant whose
+// ledger runs the notes core. Self-authenticating: the enrollment is this
+// enclave's attestation for "<tenant>/notes/receive" (from /attest,
+// /identus/attest or /enroll/wallet) and proof is the spend key's signature
+// over the receive key, so browsers call it directly (browserCors.cjs).
+app.post("/notes/address", async (req, res) => {
+  const { ledger, tenant } = req.body || {};
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  if (!rpc || !TENANT_ID.test(String(tenant))) return res.status(400).json({ error: "Invalid address request" });
+  try {
+    await ledgerQuery(rpc, `/${tenant}/notes/assets`);
+  } catch (error) {
+    return error.notFound ? res.status(404).json({ error: "This tenant has no notes core" }) : res.status(503).json({ error: "Ledger unavailable" });
+  }
+  try {
+    return res.json(NOTES.issueAddress({ ...req.body, tenant }, NOTES_CTX));
+  } catch (error) {
+    return res.status(403).json({ error: error.message || "Address refused" });
+  }
+});
 
 // A shared ledger's tenant polls: Thumbprint's own separated release, built on
 // the poll's inspection records read from the ledger itself, with enrollments

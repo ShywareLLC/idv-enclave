@@ -1,0 +1,252 @@
+// The admission gate for wire notes (core domain/state/shynotes): money as
+// two lists. Each note is a List 1 entry {amount, kem_ct} under a one-time
+// owner commitment; each note has one List 2 entry, a holder hash this gate
+// derives privately, so the ledger never pairs a holder with a note and the
+// lists stay the same length.
+//
+// Payer initiated. The payee holds one reusable receive address, issued here
+// from an enrollment for "<tenant>/notes/receive":
+//   {tenant, kem_pub (ML-KEM-768), spend_pub (ML-DSA-65), holder, sig}
+// holder is the payee's identity_hash sealed to this enclave (AES-256-GCM), so
+// payers and relays carry it without reading it; sig is the enclave's.
+// The payer encapsulates to kem_pub, derives tag = sha256("shynotes-tag-v1\0"
+// || shared secret), and writes owner_hash = noteOwner(spend_pub, tag) and the
+// ciphertext into the note; the payee finds its notes by trial decapsulation.
+// The payer knows the tag but not the spend key, so cannot spend what it paid.
+//
+// Two envelopes, each against one asset's records (scope = asset id):
+//   pay   inputs [{note_id, tag, address}] each signed by its address's spend
+//         key, outputs [{amount, kem_ct, owner_hash, tag, address}] summing to
+//         the inputs, less a burn when `burn` names a pending issuance (then
+//         the tenant authority co-signs: a burn is a redemption it settles).
+//   mint  a pending issuance's delta placed into outputs, signed by a tenant
+//         authority key (the issuance on chain says how much; this says to whom).
+// The release names the issuances it applies (`applied`); the chain checks
+// conservation, that spent ids never return and that notes never change.
+//
+// Residual (same as shystore's gate): the relay that forwards an envelope sees
+// the note ids an address spends and the amounts it pays; the ledger does not.
+const crypto = require('node:crypto');
+const pq = require('./pqKey.cjs');
+const { recordsRoot } = require('./twoListPublication.cjs');
+
+const DOMAIN = 'shynotes';
+const TX_RELEASE = 3;
+const KEM_PUB_BYTES = 1184;
+const KEM_CT_BYTES = 1088;
+const MAX_SUPPLY = 2 ** 53 - 1;
+const MAX_NOTES = 64;
+const ASSET_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const RECEIVE_SCOPE = tenant => `${tenant}/notes/receive`;
+
+const hex32 = v => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+const sha256 = v => crypto.createHash('sha256').update(v).digest('hex');
+const fail = message => { throw new Error(message); };
+const amountOK = v => Number.isSafeInteger(v) && v >= 1 && v <= MAX_SUPPLY;
+
+function canonicalBase64(value, bytes) {
+  if (typeof value !== 'string') return false;
+  const raw = Buffer.from(value, 'base64');
+  return raw.length === bytes && raw.toString('base64') === value;
+}
+
+// Keys from the enclave's root seed (HKDF input only; pqKey.cjs).
+function notesKeys(rootSeed) {
+  const derive = label => Buffer.from(crypto.hkdfSync('sha256', rootSeed, Buffer.alloc(0), Buffer.from(label, 'utf8'), 32));
+  return { seal: derive('shynotes-holder-seal-v1'), hash: derive('shynotes-holder-hash-v1') };
+}
+
+function noteOwner(spendPub, tag) {
+  return sha256('shynotes-owner-v1:' + spendPub + ':' + tag);
+}
+
+function addressMessage(a) {
+  return Buffer.from(sha256(`shynotes-address-v1\0${a.tenant}\0${a.kem_pub}\0${a.spend_pub}\0${a.holder}`), 'hex');
+}
+const addressID = a => addressMessage(a).toString('hex');
+
+// What the spend key signs to ask for an address with this receive key.
+function addressRequestMessage(tenant, kemPub) {
+  return `shynotes-address-request-v1:${tenant}:${kemPub}`;
+}
+
+function sealHolder(keys, tenant, identityHash) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', keys.seal, iv);
+  c.setAAD(Buffer.from('shynotes-holder-v1:' + tenant));
+  const body = Buffer.concat([c.update(Buffer.from(identityHash, 'hex')), c.final()]);
+  return Buffer.concat([iv, body, c.getAuthTag()]).toString('base64');
+}
+
+function openHolder(keys, tenant, holder) {
+  const raw = Buffer.from(String(holder || ''), 'base64');
+  if (raw.length !== 12 + 32 + 16) fail('Invalid receive address');
+  try {
+    const d = crypto.createDecipheriv('aes-256-gcm', keys.seal, raw.subarray(0, 12));
+    d.setAAD(Buffer.from('shynotes-holder-v1:' + tenant));
+    d.setAuthTag(raw.subarray(44));
+    return Buffer.concat([d.update(raw.subarray(12, 44)), d.final()]).toString('hex');
+  } catch { return fail('Invalid receive address'); }
+}
+
+// Issue a receive address from an enrollment for "<tenant>/notes/receive"
+// (this enclave's idv_attestation_sig over sha256(spend_pub || scope ||
+// identity_hash)) and the spend key's proof that it chose this receive key.
+function issueAddress({ tenant, kem_pub, spend_pub, identity_hash, idv_attestation_sig, proof }, { keys, publicKey, privateKey }) {
+  if (typeof kem_pub !== 'string' || !/^[0-9a-f]+$/.test(kem_pub) || kem_pub.length !== KEM_PUB_BYTES * 2) fail('Invalid receive key');
+  if (!pq.PUB_HEX.test(spend_pub || '') || !hex32(identity_hash)) fail('Invalid enrollment identity or device key');
+  const enrollment = crypto.createHash('sha256').update(spend_pub + RECEIVE_SCOPE(tenant) + identity_hash).digest();
+  if (!pq.verify(publicKey, enrollment, idv_attestation_sig)) fail('Invalid enrollment authority signature');
+  if (!pq.verify(pq.publicKeyFromHex(spend_pub), addressRequestMessage(tenant, kem_pub), proof)) fail('Invalid device signature');
+  const address = { tenant, kem_pub, spend_pub, holder: sealHolder(keys, tenant, identity_hash) };
+  return { ...address, sig: crypto.sign(null, addressMessage(address), privateKey).toString('base64') };
+}
+
+// A receive address this enclave issued for this tenant -> the holder's identity_hash.
+function checkAddress(address, tenant, ctx) {
+  const a = address || {};
+  if (a.tenant !== tenant || !pq.PUB_HEX.test(a.spend_pub || '') || typeof a.kem_pub !== 'string' || a.kem_pub.length !== KEM_PUB_BYTES * 2) fail('Invalid receive address');
+  if (!pq.verify(ctx.publicKey, addressMessage(a), a.sig)) fail('Invalid receive address');
+  return openHolder(ctx.keys, tenant, a.holder);
+}
+
+function holderHash(keys, tenant, asset, identityHash, noteID) {
+  return crypto.createHmac('sha256', keys.hash).update(`${identityHash}\0${tenant}\0${asset}\0${noteID}`).digest('hex');
+}
+
+function outputsHash(outputs) {
+  return sha256(outputs.map(o => `${o.amount}:${sha256(String(o.kem_ct))}:${o.owner_hash}:${addressID(o.address || {})}`).join('\n'));
+}
+
+// What the spend keys (pay) and the tenant authority (mint, burn) sign.
+function notesMessage(op, { tenant, asset_id, nonce, beacon_block_hash, issuance_id, input_ids, outputs }) {
+  return Buffer.from(sha256(`shynotes-${op}-v1\0${tenant}\0${asset_id}\0${nonce}\0${beacon_block_hash}\0${issuance_id || ''}\0${(input_ids || []).join(',')}\0${outputsHash(outputs)}`), 'hex');
+}
+
+function noteID(beaconHash, nonce, index) {
+  const i = Buffer.alloc(4); i.writeUInt32BE(index);
+  return sha256(Buffer.concat([Buffer.from(beaconHash, 'hex'), Buffer.from(nonce, 'hex'), i]));
+}
+
+function admissionFailureCode(error) {
+  const codes = {
+    'Invalid receive address': 'invalid_address',
+    'Invalid nonce or stale ledger beacon': 'invalid_or_expired_beacon',
+    'Invalid note': 'invalid_note',
+    'Invalid spend signature': 'invalid_spend_signature',
+    'Does not own the note': 'owner_mismatch',
+    'Note is not unspent': 'note_spent',
+    'Issuance is not pending': 'issuance_not_pending',
+    'Invalid authority signature': 'invalid_authority_signature',
+    'Value not conserved': 'value_not_conserved',
+    'Unsupported admission envelope': 'invalid_envelope',
+  };
+  return Object.hasOwn(codes, error?.message) ? codes[error.message] : 'admission_rejected';
+}
+
+// snapshot: /<tenant>/notes/records/<asset>; issuances: /<tenant>/notes/issuances/<asset>
+// (pending only); authorityKeys: the tenant manifest's governance.authority_keys (hex).
+function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, authorityKeys, beacons }, ctx) {
+  if (!ASSET_ID.test(String(asset_id))) fail('Invalid asset');
+  const records = JSON.parse(snapshot.records);
+  const period = records.period;
+  if (records.contract !== DOMAIN + '-records-v1' || period?.period_id !== asset_id || period.status !== 'open') fail('Scope is not open');
+  if (recordsRoot(DOMAIN, asset_id, snapshot.records) !== snapshot.records_root) fail('Snapshot commitment mismatch');
+  if (!Array.isArray(envelopes) || !envelopes.length || envelopes.length > 64) fail('Invalid admission batch');
+  const notes = new Map(records.submissions.map(s => [s.submission_id, { ...s }]));
+  const holders = new Set(records.participants.map(p => p.identity_hash));
+  if (notes.size !== records.submissions.length || holders.size !== records.participants.length || notes.size !== holders.size) fail('Invalid two-list snapshot');
+  const pending = new Map((issuances || []).filter(i => i.asset_id === asset_id && !i.applied).map(i => [i.issuance_id, i]));
+  const authorities = (authorityKeys || []).filter(k => pq.PUB_HEX.test(String(k).toLowerCase())).map(k => pq.publicKeyFromHex(String(k).toLowerCase()));
+  const byAuthority = (message, sig) => authorities.some(k => pq.verify(k, message, sig));
+  const applied = [];
+  let newEnrollments = 0;
+
+  for (const [submissionIndex, envelope] of envelopes.entries()) {
+    try {
+      const { op, data } = envelope || {};
+      if (!['pay', 'mint'].includes(op) || data?.asset_id !== asset_id) fail('Unsupported admission envelope');
+      if (!hex32(data.nonce) || !hex32(data.beacon_block_hash) || beacons[String(data.beacon_block_height)] !== data.beacon_block_hash) fail('Invalid nonce or stale ledger beacon');
+      const outputs = data.outputs;
+      const inputs = op === 'pay' ? data.inputs : [];
+      if (!Array.isArray(outputs) || outputs.length > MAX_NOTES || !Array.isArray(inputs) || inputs.length > MAX_NOTES) fail('Unsupported admission envelope');
+      const issuanceID = op === 'mint' ? data.issuance_id : data.burn;
+      const ids = outputs.map((_, i) => noteID(data.beacon_block_hash, data.nonce, i));
+      const inputIDs = inputs.map(i => i?.note_id);
+      if (inputIDs.some(id => !hex32(id)) || new Set(inputIDs).size !== inputIDs.length) fail('Unsupported admission envelope');
+
+      // Already published: every input gone, every output in place.
+      if (ids.length && ids.every(id => notes.has(id)) && inputIDs.every(id => !notes.has(id)) && (!issuanceID || !pending.has(issuanceID))) continue;
+
+      let outTotal = 0;
+      const placed = outputs.map((o, i) => {
+        if (!amountOK(o?.amount) || !canonicalBase64(o.kem_ct, KEM_CT_BYTES) || !hex32(o.owner_hash) || !hex32(o.tag)) fail('Invalid note');
+        const holder = checkAddress(o.address, tenant, ctx);
+        if (noteOwner(o.address.spend_pub, o.tag) !== o.owner_hash) fail('Invalid note');
+        outTotal += o.amount;
+        if (outTotal > MAX_SUPPLY) fail('Value not conserved');
+        return { id: ids[i], holder, note: { submission_id: ids[i], payload: { amount: o.amount, kem_ct: o.kem_ct }, owner_hash: o.owner_hash } };
+      });
+      const message = notesMessage(op, { tenant, asset_id, nonce: data.nonce, beacon_block_hash: data.beacon_block_hash, issuance_id: issuanceID, input_ids: inputIDs, outputs });
+
+      let inTotal = 0;
+      const removed = [];
+      if (op === 'pay') {
+        if (!inputs.length || !Array.isArray(data.signatures) || data.signatures.length !== inputs.length) fail('Unsupported admission envelope');
+        for (const [k, input] of inputs.entries()) {
+          const note = notes.get(input.note_id);
+          if (!note) fail('Note is not unspent');
+          if (!hex32(input.tag)) fail('Does not own the note');
+          const holder = checkAddress(input.address, tenant, ctx);
+          if (noteOwner(input.address.spend_pub, input.tag) !== note.owner_hash) fail('Does not own the note');
+          if (!pq.verify(pq.publicKeyFromHex(input.address.spend_pub), message, data.signatures[k])) fail('Invalid spend signature');
+          const h = holderHash(ctx.keys, tenant, asset_id, holder, input.note_id);
+          if (!holders.has(h)) fail('Does not own the note');
+          inTotal += note.payload.amount;
+          removed.push([input.note_id, h]);
+        }
+      }
+
+      let delta = 0;
+      if (issuanceID !== undefined) {
+        const is = pending.get(issuanceID);
+        if (!hex32(issuanceID) || !is || applied.includes(issuanceID)) fail('Issuance is not pending');
+        if ((op === 'mint') !== (is.delta > 0)) fail('Issuance is not pending');
+        if (!byAuthority(message, data.authority_sig)) fail('Invalid authority signature');
+        delta = is.delta;
+      } else if (op === 'mint') fail('Issuance is not pending');
+      if (outTotal !== inTotal + delta) fail('Value not conserved');
+      if (op === 'mint' && !outputs.length) fail('Value not conserved');
+
+      for (const [id, h] of removed) { notes.delete(id); holders.delete(h); }
+      for (const p of placed) {
+        if (notes.has(p.id)) fail('Unsupported admission envelope');
+        const h = holderHash(ctx.keys, tenant, asset_id, p.holder, p.id);
+        notes.set(p.id, p.note);
+        holders.add(h);
+        newEnrollments++;
+      }
+      if (issuanceID !== undefined) applied.push(issuanceID);
+    } catch (error) { error.submissionIndex = submissionIndex; throw error; }
+  }
+  if (notes.size !== holders.size) fail('Admission broke count-match');
+  const release = {
+    contract: DOMAIN + '-separated-release-v1', scoping_id: asset_id, expected_records_root: snapshot.records_root,
+    submissions: [...notes.values()].sort((a, b) => (a.submission_id < b.submission_id ? -1 : 1)),
+    participants: [...holders].sort().map(identity_hash => ({ identity_hash })),
+    new_enrollments: newEnrollments,
+  };
+  if (applied.length) release.applied = applied;
+  return release;
+}
+
+function signNotesRelease(release, privateKey) {
+  const data = JSON.stringify(release);
+  const message = crypto.createHash('sha256').update(DOMAIN + '-separated-release-v1\0').update(data).digest();
+  return { type: TX_RELEASE, data: release, signature: crypto.sign(null, message, privateKey).toString('base64') };
+}
+
+module.exports = {
+  RECEIVE_SCOPE, notesKeys, noteOwner, addressID, addressRequestMessage, issueAddress, checkAddress,
+  holderHash, outputsHash, notesMessage, noteID, buildNotesRelease, signNotesRelease, admissionFailureCode,
+};

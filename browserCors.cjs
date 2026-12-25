@@ -3,7 +3,8 @@
 // browserCors.cjs -- CORS for the routes a consumer's web page calls directly.
 // Each is self-authenticating: a device secret's HMAC (/attest), a one-time
 // enrollment secret (/device-secret/enroll), a wallet signature
-// (/enroll/wallet) or a holder's verified presentation (/identus/*). None
+// (/enroll/wallet), a holder's verified presentation (/identus/*) or an
+// enrollment plus the spend key's proof (/notes/address). None
 // reads cookies, so any origin may call them, without credentials. The
 // consumer's server never has to relay them, and never sees what they carry.
 
@@ -13,6 +14,7 @@ const BROWSER_ROUTES = new Set([
   "/enroll/wallet",
   "/identus/presentation-request",
   "/identus/attest",
+  "/notes/address",
 ]);
 
 const HEADERS = {
