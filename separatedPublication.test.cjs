@@ -128,3 +128,36 @@ test('an open-ended poll (end_time 0) stays open until it is closed',()=>{
   assert.throws(()=>build(snapshot(),[input(2,['yes'])]),/Poll is not open/);
  }finally{poll.end_time=saved;}
 });
+
+test('sealed poll: commitments while open, reveals while paused, abstain when unrevealed',()=>{
+ const {sealedCommitment,sealedSigMessage,revealSigMessage}=require('./separatedPublication.cjs');
+ assert.equal(sealedCommitment('poll',['yes'],'5'.repeat(64)),'3a2d24f43ed843d8558c962db33262b49866257a0b58b95381be287a66f9320c');
+ const sealedPoll={...poll,sealed:true};
+ const snap=(votes=[],voters=[],p=sealedPoll)=>{const records=JSON.stringify({contract:'shyvoting-inspection-v1',poll:p,votes,voters});return {records,records_root:hash('shyvoting-state-v2:poll:poll\0'+records)};};
+ const salt='5'.repeat(64),commitment=sealedCommitment('poll',['yes'],salt),nonce='a'.repeat(64);
+ const cast={type:2,data:{scoping_id:'poll',voter_pub_key:voter,identity_hash:identity,beacon_block_hash:beacon,beacon_block_height:1,submission_nonce:nonce,commitment,
+  idv_attestation_sig:crypto.sign(null,crypto.createHash('sha256').update(voter+'poll'+identity).digest(),authority.privateKey).toString('base64'),
+  voter_sig:crypto.sign(null,Buffer.from(sealedSigMessage(2,nonce,'poll',commitment)),device.privateKey).toString('base64')}};
+ const first=build(snap(),[cast]);
+ assert.deepEqual(first.ballots[0].choices,[]);assert.equal(first.ballots[0].commitment,commitment);assert.equal(first.new_enrollments,1);
+ assert.equal(JSON.stringify(first).includes('"yes"'),false);
+ // Choices in the clear on a sealed poll, or a cast without a commitment, are refused.
+ assert.throws(()=>build(snap(),[input(2,['yes'])]),/commitment/);
+ // Retry is idempotent.
+ assert.equal(build(snap(first.ballots,first.participants),[cast]).new_enrollments,0);
+ const id=first.ballots[0].ballot_id;
+ const reveal=(choices,s=salt)=>({type:8,data:{scoping_id:'poll',old_submission_id:id,choices,salt:s,voter_pub_key:voter,submission_nonce:'e'.repeat(64),beacon_block_hash:beacon,beacon_block_height:1,
+  voter_sig:crypto.sign(null,Buffer.from(revealSigMessage(id,'poll',choices,s)),device.privateKey).toString('base64')}});
+ // Not while open.
+ assert.throws(()=>build(snap(first.ballots,first.participants),[reveal(['yes'])]),/paused/);
+ const paused={...sealedPoll,status:'closed'};
+ const pausedState=snap(first.ballots,first.participants,paused);
+ assert.throws(()=>build(pausedState,[reveal(['no'])]),/commitment/);
+ assert.throws(()=>build(pausedState,[cast]),/not open/);
+ const forged=reveal(['yes']);forged.data.voter_sig=Buffer.alloc(64).toString('base64');
+ assert.throws(()=>build(pausedState,[forged]),/device signature/);
+ const opened=build(pausedState,[reveal(['yes'])]);
+ assert.deepEqual(opened.ballots[0].choices,['yes']);assert.equal(opened.ballots[0].salt,salt);assert.equal(opened.ballots[0].commitment,commitment);
+ assert.equal(opened.new_enrollments,0);assert.deepEqual(opened.participants,first.participants);
+ assert.equal(JSON.stringify(opened).includes(voter),false);
+});

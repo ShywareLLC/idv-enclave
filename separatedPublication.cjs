@@ -11,6 +11,18 @@ function encodeChoices(choices) {
 function deviceSigMessage(type, nonce, pollID, choices) {
   return (type === 6 ? 'update:' : '') + nonce + ':' + pollID + ':' + encodeChoices(choices);
 }
+// A sealed poll's ballot carries only a commitment while the poll is open
+// (core ballotrules.SealedCommitment); the device signs the commitment where
+// it would sign choices, and reveals choices and salt while the poll is paused.
+function sealedCommitment(pollID, choices, saltHex) {
+  return crypto.createHash('sha256').update('shyvoting-sealed-v1\0' + pollID + '\0' + encodeChoices(choices) + '\0' + saltHex).digest('hex');
+}
+function sealedSigMessage(type, nonce, pollID, commitment) {
+  return (type === 6 ? 'update:' : '') + nonce + ':' + pollID + ':sealed:' + commitment;
+}
+function revealSigMessage(ballotID, pollID, choices, saltHex) {
+  return 'reveal:' + ballotID + ':' + pollID + ':' + encodeChoices(choices) + ':' + saltHex;
+}
 const hex32 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const voterKey = value => typeof value === 'string' && pq.PUB_HEX.test(value);
@@ -37,6 +49,10 @@ function admissionFailureCode(error) {
     'Replacement ballot ID already exists': 'replacement_exists',
     'Unsupported admission envelope': 'invalid_envelope',
     'Participant is restricted by the eligibility authority': 'eligibility_restricted',
+    'Invalid commitment': 'invalid_commitment',
+    'Reveal only while the poll is paused': 'reveal_not_paused',
+    'Reveal target is absent': 'reveal_target_absent',
+    'Reveal does not match the commitment': 'reveal_mismatch',
   };
   return Object.hasOwn(codes, error?.message) ? codes[error.message] : 'admission_rejected';
 }
@@ -64,8 +80,11 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
   const poll = records.poll;
   const enrollmentScope = options.enrollmentScope || poll?.poll_id;
   const weighted = poll?.weighted === true;
+  const sealed = poll?.sealed === true;
   const open = !(poll?.status === 'closed' || now < poll?.start_time || (poll?.end_time > 0 && now >= poll?.end_time));
-  if (records.contract !== 'shyvoting-inspection-v1' || !poll?.poll_id || (!open && !options.removalOnly)) fail('Poll is not open');
+  // A paused poll takes removals, and on a sealed poll reveals (type 8) only.
+  const revealBatch = sealed && Array.isArray(submissions) && submissions.length > 0 && submissions.every(envelope => envelope?.type === 8);
+  if (records.contract !== 'shyvoting-inspection-v1' || !poll?.poll_id || (!open && !options.removalOnly && !revealBatch)) fail('Poll is not open');
   const expectedRoot = hash(Buffer.from('shyvoting-state-v2:poll:' + poll.poll_id + '\0' + snapshot.records));
   if (expectedRoot !== snapshot.records_root) fail('Snapshot commitment mismatch');
   if (!Array.isArray(submissions) || submissions.length > 256 || (options.removalOnly ? submissions.length : !submissions.length)) fail('Invalid admission batch');
@@ -81,14 +100,41 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
   for (const [submissionIndex, envelope] of submissions.entries()) {
     try {
     const data = envelope.data;
+    if (envelope.type === 8 && sealed && data?.scoping_id === poll.poll_id) {
+      if (open) fail('Reveal only while the poll is paused');
+      if (!voterKey(data.voter_pub_key)) fail('Invalid enrollment identity or device key');
+      const target = ballots.get(data.old_submission_id);
+      if (!target || !hex32(target.commitment)) fail('Reveal target is absent');
+      if (target.voter_pub_key_hash !== hash('partition-migration-auth:' + data.voter_pub_key + ':' + poll.poll_id)) fail('Update does not own an active ballot');
+      const choices = data.choices;
+      if (!Array.isArray(choices) || !choices.length || new Set(choices).size !== choices.length || choices.some(choice => !poll.options.includes(choice)) || (poll.voting_method === 'plurality' && choices.length !== 1)) fail('Invalid choices');
+      if (!hex32(data.salt)) fail('Reveal does not match the commitment');
+      if (!pq.verify(pq.publicKeyFromHex(data.voter_pub_key), revealSigMessage(target.ballot_id, poll.poll_id, choices, data.salt), data.voter_sig)) fail('Invalid voter device signature');
+      if (sealedCommitment(poll.poll_id, choices, data.salt) !== target.commitment) fail('Reveal does not match the commitment');
+      if (Array.isArray(target.choices) && target.choices.length) {
+        if (JSON.stringify(target.choices) === JSON.stringify(choices) && target.salt === data.salt) continue;
+        fail('Reveal does not match the commitment');
+      }
+      ballots.set(target.ballot_id, { ...target, choices: [...choices], salt: data.salt });
+      continue;
+    }
     if (![2, 6].includes(envelope.type) || data?.scoping_id !== poll.poll_id) fail('Unsupported admission envelope');
     if (!voterKey(data.voter_pub_key) || !hex32(data.identity_hash)) fail('Invalid enrollment identity or device key');
     if (restricted.has(data.identity_hash)) fail('Participant is restricted by the eligibility authority');
     const nonce = envelope.type === 2 ? data.submission_nonce : data.new_submission_nonce;
-    const choices = envelope.type === 2 ? data.choices : data.new_choices;
+    // On a sealed poll a cast or change carries its commitment and no
+    // choices; a change without one is a withdrawal.
+    const commitment = sealed ? data.commitment : undefined;
+    const sentChoices = envelope.type === 2 ? data.choices : data.new_choices;
+    if (sealed) {
+      if ((commitment !== undefined || envelope.type === 2) && !hex32(commitment)) fail('Invalid commitment');
+      if (Array.isArray(sentChoices) && sentChoices.length) fail('Invalid commitment');
+    } else if (data.commitment !== undefined) fail('Invalid commitment');
+    const choices = sealed ? [] : sentChoices;
+    const sealedCast = sealed && hex32(commitment);
     if (!hex32(nonce) || !hex32(data.beacon_block_hash) || beacons[String(data.beacon_block_height)] !== data.beacon_block_hash) fail('Invalid nonce or stale ledger beacon');
     if (!['', undefined, 'nonce_only'].includes(data.submission_identifier_derivation)) fail('Unsupported submission identifier derivation');
-    const deviceMessage = deviceSigMessage(envelope.type, nonce, poll.poll_id, choices);
+    const deviceMessage = sealedCast ? sealedSigMessage(envelope.type, nonce, poll.poll_id, commitment) : deviceSigMessage(envelope.type, nonce, poll.poll_id, choices);
     if (!pq.verify(pq.publicKeyFromHex(data.voter_pub_key), deviceMessage, data.voter_sig)) fail('Invalid voter device signature');
     if (weighted && !(Number.isSafeInteger(data.weight) && data.weight >= 1)) fail('Invalid ballot weight');
     if (!weighted && data.weight !== undefined) fail('Invalid ballot weight');
@@ -109,10 +155,13 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
       if (!previous) fail('Recovery target is absent');
       owner = previous.voter_pub_key_hash;
     }
+    // What the ballot says: its choices, or on a sealed poll its commitment.
+    const directed = sealedCast || choices.length > 0;
+    const sameDirection = existing => sealed ? existing.commitment === commitment : JSON.stringify(existing.choices) === JSON.stringify(choices);
     if (envelope.type === 2) {
-      if (!choices.length) fail('Empty cast');
+      if (!directed) fail('Empty cast');
       const existing = ballots.get(ballotID);
-      if (existing && participants.has(data.identity_hash) && existing.voter_pub_key_hash === owner && JSON.stringify(existing.choices) === JSON.stringify(choices) && sameWeight(existing, weighted, data)) continue;
+      if (existing && participants.has(data.identity_hash) && existing.voter_pub_key_hash === owner && sameDirection(existing) && sameWeight(existing, weighted, data)) continue;
       if (participants.has(data.identity_hash) || existing) fail('Duplicate cast');
       if (data.didit_session_id) {
         if (usedSessions.has(data.didit_session_id)) fail('Repeated verification session within a batch');
@@ -121,15 +170,16 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
       newEnrollments++;
     } else {
       const existing = ballots.get(ballotID);
-      if (choices.length && existing && participants.has(data.identity_hash) && existing.voter_pub_key_hash === owner && JSON.stringify(existing.choices) === JSON.stringify(choices) && sameWeight(existing, weighted, data)) continue;
+      if (directed && existing && participants.has(data.identity_hash) && existing.voter_pub_key_hash === owner && sameDirection(existing) && sameWeight(existing, weighted, data)) continue;
       const old = ballots.get(data.old_submission_id);
-      if (!choices.length && !old && !participants.has(data.identity_hash)) continue;
+      if (!directed && !old && !participants.has(data.identity_hash)) continue;
       if (!old || old.voter_pub_key_hash !== owner || !participants.has(data.identity_hash)) fail('Update does not own an active ballot');
       if (ballotID !== data.old_submission_id && ballots.has(ballotID)) fail('Replacement ballot ID already exists');
       ballots.delete(data.old_submission_id);
-      if (!choices.length) { participants.delete(data.identity_hash); continue; }
+      if (!directed) { participants.delete(data.identity_hash); continue; }
     }
-    ballots.set(ballotID, weighted ? { ballot_id: ballotID, choices: [...choices], weight: data.weight, voter_pub_key_hash: owner } : { ballot_id: ballotID, choices: [...choices], voter_pub_key_hash: owner });
+    const record = { ballot_id: ballotID, choices: [...choices], ...(weighted ? { weight: data.weight } : {}), voter_pub_key_hash: owner, ...(sealed ? { commitment } : {}) };
+    ballots.set(ballotID, record);
     participants.set(data.identity_hash, { identity_hash: data.identity_hash });
     } catch (error) { error.submissionIndex = submissionIndex; throw error; }
   }
@@ -147,4 +197,4 @@ function signSeparatedRelease(release, privateKey) {
   return { type: 12, data: release, signature: crypto.sign(null, message, privateKey).toString('base64') };
 }
 
-module.exports = { encodeChoices, deviceSigMessage, enrollmentMessage, buildSeparatedRelease, signSeparatedRelease, admissionFailureCode };
+module.exports = { encodeChoices, deviceSigMessage, sealedCommitment, sealedSigMessage, revealSigMessage, enrollmentMessage, buildSeparatedRelease, signSeparatedRelease, admissionFailureCode };
