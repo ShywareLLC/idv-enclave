@@ -1,4 +1,4 @@
-// The admission gate for two-list cores (shystore today; shychat next): the
+// The admission gate for two-list cores (shystore, shychat): the
 // generic form of buildSeparatedRelease (separatedPublication.cjs), which stays
 // voting's own and unchanged. Core counterpart: ShywareLLC/core
 // protocol/submission/release.go.
@@ -15,7 +15,7 @@
 const crypto = require('node:crypto');
 const pq = require('./pqKey.cjs');
 
-const DOMAINS = { store: { domain: 'shystore', txType: 8 } };
+const DOMAINS = { store: { domain: 'shystore', txType: 8 }, chat: { domain: 'shychat', txType: 7 } };
 const MAX_PAYLOAD_BYTES = 64 * 1024;
 const hex32 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');

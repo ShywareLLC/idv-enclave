@@ -95,3 +95,20 @@ test('the signature covers the exact release JSON', () => {
   const message = crypto.createHash('sha256').update('shystore-separated-release-v1\0').update(JSON.stringify(signed.data)).digest();
   assert.ok(crypto.verify(null, message, enclave.publicKey, Buffer.from(signed.signature, 'base64')));
 });
+
+test('chat: a mailbox release is shychat\'s, signed for its own domain', () => {
+  const records = JSON.stringify({ contract: 'shychat-records-v1',
+    period: { period_id: 'vault', domain_type: 'shychat', start_time: 1, status: 'open', created_at: 1 }, submissions: [], participants: [] });
+  const snapshot = { records, records_root: recordsRoot('shychat', 'vault', records) };
+  const alice = participant('alice', 'keybox/chat/vault', 'keybox/chat/vault');
+  const release = buildTwoListRelease({ core: 'chat', tenant: 'keybox', snapshot, submissions: [alice.envelope('submit', { sealed: 'c1' })],
+    authorityPublicKey: enclave.publicKey, beacons });
+  assert.equal(release.contract, 'shychat-separated-release-v1');
+  assert.equal(release.submissions.length, 1);
+  const signed = signTwoListRelease('chat', release, enclave.privateKey);
+  assert.equal(signed.type, 7);
+  const message = crypto.createHash('sha256').update('shychat-separated-release-v1\0').update(JSON.stringify(signed.data)).digest();
+  assert.ok(crypto.verify(null, message, enclave.publicKey, Buffer.from(signed.signature, 'base64')));
+  assert.throws(() => buildTwoListRelease({ core: 'chat', tenant: 'keybox', snapshot, submissions: [participant('bob').envelope('submit', { sealed: 'x' })],
+    authorityPublicKey: enclave.publicKey, beacons }), /./, 'a store enrollment is worthless for a mailbox');
+});
