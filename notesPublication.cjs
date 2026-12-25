@@ -14,7 +14,8 @@
 // ciphertext into the note; the payee finds its notes by trial decapsulation.
 // The payer knows the tag but not the spend key, so cannot spend what it paid.
 //
-// Two envelopes, each against one asset's records (scope = asset id):
+// Two envelopes, each against one asset's records (scoping_id = asset id;
+// submission_nonce and beacon_block_hash/height as every two-list envelope):
 //   pay   inputs [{note_id, tag, address}] each signed by its address's spend
 //         key, outputs [{amount, kem_ct, owner_hash, tag, address}] summing to
 //         the inputs, less a burn when `burn` names a pending issuance (then
@@ -165,13 +166,13 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
   for (const [submissionIndex, envelope] of envelopes.entries()) {
     try {
       const { op, data } = envelope || {};
-      if (!['pay', 'mint'].includes(op) || data?.asset_id !== asset_id) fail('Unsupported admission envelope');
-      if (!hex32(data.nonce) || !hex32(data.beacon_block_hash) || beacons[String(data.beacon_block_height)] !== data.beacon_block_hash) fail('Invalid nonce or stale ledger beacon');
+      if (!['pay', 'mint'].includes(op) || data?.scoping_id !== asset_id) fail('Unsupported admission envelope');
+      if (!hex32(data.submission_nonce) || !hex32(data.beacon_block_hash) || beacons[String(data.beacon_block_height)] !== data.beacon_block_hash) fail('Invalid nonce or stale ledger beacon');
       const outputs = data.outputs;
       const inputs = op === 'pay' ? data.inputs : [];
       if (!Array.isArray(outputs) || outputs.length > MAX_NOTES || !Array.isArray(inputs) || inputs.length > MAX_NOTES) fail('Unsupported admission envelope');
       const issuanceID = op === 'mint' ? data.issuance_id : data.burn;
-      const ids = outputs.map((_, i) => noteID(data.beacon_block_hash, data.nonce, i));
+      const ids = outputs.map((_, i) => noteID(data.beacon_block_hash, data.submission_nonce, i));
       const inputIDs = inputs.map(i => i?.note_id);
       if (inputIDs.some(id => !hex32(id)) || new Set(inputIDs).size !== inputIDs.length) fail('Unsupported admission envelope');
 
@@ -187,7 +188,7 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
         if (outTotal > MAX_SUPPLY) fail('Value not conserved');
         return { id: ids[i], holder, note: { submission_id: ids[i], payload: { amount: o.amount, kem_ct: o.kem_ct }, owner_hash: o.owner_hash } };
       });
-      const message = notesMessage(op, { tenant, asset_id, nonce: data.nonce, beacon_block_hash: data.beacon_block_hash, issuance_id: issuanceID, input_ids: inputIDs, outputs });
+      const message = notesMessage(op, { tenant, asset_id, nonce: data.submission_nonce, beacon_block_hash: data.beacon_block_hash, issuance_id: issuanceID, input_ids: inputIDs, outputs });
 
       let inTotal = 0;
       const removed = [];

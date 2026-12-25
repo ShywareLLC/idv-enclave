@@ -46,8 +46,8 @@ function output(to, amount) {
 }
 
 function envelope(op, fields, signers = [], authorityKey = null) {
-  const data = { asset_id: ASSET, nonce: crypto.randomBytes(32).toString('hex'), beacon_block_hash: BEACON, beacon_block_height: 9, ...fields };
-  const message = N.notesMessage(op, { tenant: TENANT, asset_id: ASSET, nonce: data.nonce, beacon_block_hash: BEACON,
+  const data = { scoping_id: ASSET, submission_nonce: crypto.randomBytes(32).toString('hex'), beacon_block_hash: BEACON, beacon_block_height: 9, ...fields };
+  const message = N.notesMessage(op, { tenant: TENANT, asset_id: ASSET, nonce: data.submission_nonce, beacon_block_hash: BEACON,
     issuance_id: op === 'mint' ? data.issuance_id : data.burn, input_ids: (data.inputs || []).map(i => i.note_id), outputs: data.outputs });
   if (op === 'pay') data.signatures = signers.map(s => sign(s.priv, message));
   if (authorityKey) data.authority_sig = sign(authorityKey.priv, message);
