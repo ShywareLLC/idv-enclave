@@ -159,7 +159,11 @@ function ballotKeyRequestMessage(userId, deviceId, voterPubKeyHex, pollId, times
 // checkScope(scope, body): null when the scope may be attested, else an
 // error message. A voting poll id has no "/"; "tenant/core/id" scopes on a
 // shyware ledger are only for tenants whose identity provider is Didit.
-function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, firebaseUidOf, documentKeyOf, checkScope = async (scope) => (scope.includes("/") ? "Ledger scopes are not configured" : null), log = async () => {}, logAttest = async () => {}, now = () => Date.now() }) {
+// checkAccount(userId, body): null, or why the account isn't proven. A
+// tenant whose manifest names a sign-in (auth.oidc) has the account's ID
+// token verified here, instead of trusting the account id its server put in
+// Didit's vendor_data.
+function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, firebaseUidOf, documentKeyOf, checkScope = async (scope) => (scope.includes("/") ? "Ledger scopes are not configured" : null), checkAccount = async () => null, log = async () => {}, logAttest = async () => {}, now = () => Date.now() }) {
   createDeviceSecretTables(db);
   // Sessions are kept as hashes: the table itself never holds a usable id.
   const sessionHash = (id) => crypto.createHash("sha256").update(id, "utf8").digest("hex");
@@ -177,6 +181,12 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
     ];
     if (problems.length) {
       return res.status(400).json({ error: `Enrollment request rejected: ${problems.join("; ")}`, problems });
+    }
+    let accountProblem;
+    try { accountProblem = await checkAccount(user_id, req.body); } catch { return res.status(503).json({ error: "Sign-in verification unavailable" }); }
+    if (accountProblem) {
+      await log({ timestamp: new Date(now()).toISOString(), user_id, outcome: "account_unproven" });
+      return res.status(403).json({ error: accountProblem, code: "account_unproven" });
     }
     const hash = sessionHash(session_id);
     if (db.prepare("SELECT 1 FROM consumed_device_secret_sessions WHERE session_hash = ?").get(hash)) {

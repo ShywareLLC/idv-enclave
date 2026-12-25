@@ -12,7 +12,7 @@ const BROWSER_ROUTES = new Set([
   "/device-secret/enroll",
   "/attest",
   "/enroll/wallet",
-  "/enroll/firebase",
+  "/enroll/oidc",
   "/identus/presentation-request",
   "/identus/attest",
   "/notes/address",

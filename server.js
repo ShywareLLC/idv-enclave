@@ -747,9 +747,22 @@ app.post("/voter-reveal/identity", async (req, res) => {
 // the enclave vouches for its signing key; the device then signs each
 // vote-share grant itself. A Didit session id alone can do neither.
 // See voteShareGrants.cjs.
+// Sign-in accounts (oidcEnrollment.cjs): each issuer's keys, cached; a
+// tenant's manifest is read from the community ledgers it may live on.
+const oidcEnrollment = require("./oidcEnrollment.cjs");
+const issuerKeys = oidcEnrollment.createIssuerKeys();
+async function anyTenantManifest(tenant) {
+  for (const ledger of Object.keys(TWO_LIST_LEDGERS)) {
+    const m = await tenantManifest(ledger, tenant);
+    if (m) return m;
+  }
+  return null;
+}
+
 require("./voteShareGrants.cjs").installVoteShareRoutes(app, {
   db,
   privateKey: PRIVATE_KEY_OBJ,
+  checkAccount: oidcEnrollment.createAccountCheck({ manifestOf: anyTenantManifest, keysFor: (issuer) => issuerKeys(issuer) }),
   documentKeyOf(decision) {
     const idv = decision.id_verification || {};
     if (!idv.document_number) return null;
@@ -1389,17 +1402,15 @@ app.post("/enroll/wallet", async (req, res) => {
   }
 });
 
-// POST /enroll/firebase {ledger, scope, device_pub_key, id_token, grant?}: for
-// tenants whose on-chain manifest names the firebase provider. The enclave
-// verifies the ID token against Google's keys for the manifest's
-// identity.firebase_project_id; the uid stays here. Self-authenticating like
-// /attest; browsers enroll directly (browserCors.cjs). Polls as for wallet
-// tenants: the poll must exist, authority keys gate it by grant (whose
-// holder_ref is this account's "<tenant>/recovery/holder" identity), and a
-// weighted poll binds the grant's weight.
-const firebaseEnrollment = require("./firebaseEnrollment.cjs");
-const firebaseKeys = firebaseEnrollment.createJwksCache();
-app.post("/enroll/firebase", async (req, res) => {
+// POST /enroll/oidc {ledger, scope, device_pub_key, id_token, grant?}: for
+// tenants that verify no one (identity.provider "none") and name a sign-in
+// (auth.oidc). The enclave verifies the account's ID token against the
+// issuer's keys; the subject stays here (oidcEnrollment.cjs). Self-
+// authenticating like /attest; browsers enroll directly (browserCors.cjs).
+// Polls as for wallet tenants: the poll must exist, authority keys gate it by
+// grant (whose holder_ref is this account's "<tenant>/recovery/holder"
+// identity), and a weighted poll binds the grant's weight.
+app.post("/enroll/oidc", async (req, res) => {
   res.set("Cache-Control", "no-store");
   const { ledger, scope } = req.body || {};
   const [tenant, core, id, extra] = typeof scope === "string" ? scope.split("/") : [];
@@ -1407,13 +1418,14 @@ app.post("/enroll/firebase", async (req, res) => {
   let manifest;
   try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
   if (manifest === null) return res.status(404).json({ error: "Unknown tenant" });
-  if (manifest?.identity?.provider !== "firebase") return res.status(403).json({ error: "This tenant does not use Firebase identity" });
-  if (!scopeAllowed("firebase", core, id, "firebase")) return res.status(403).json({ error: "This tenant's identity provider does not use this scope", code: "scope_refused" });
-  let uid;
+  const oidc = oidcEnrollment.oidcOf(manifest);
+  if (manifest?.identity?.provider !== "none" || !oidc) return res.status(403).json({ error: "This tenant does not enroll by sign-in alone" });
+  if (!scopeAllowed("none", core, id, "oidc")) return res.status(403).json({ error: "This tenant's identity provider does not use this scope", code: "scope_refused" });
+  let sub;
   try {
-    uid = firebaseEnrollment.verifyIdToken(req.body.id_token, manifest.identity.firebase_project_id, await firebaseKeys());
+    sub = oidcEnrollment.verifyIdToken(req.body.id_token, oidc, await issuerKeys(oidc.issuer));
   } catch (error) {
-    return res.status(error.message === "Firebase signing keys unavailable" ? 503 : 403).json({ error: error.message, code: "firebase_refused" });
+    return res.status(error.message === "Sign-in keys unavailable" ? 503 : 403).json({ error: error.message, code: "account_unproven" });
   }
   let weight;
   if (core === "voting") {
@@ -1430,13 +1442,13 @@ app.post("/enroll/firebase", async (req, res) => {
       } catch (e) {
         return res.status(403).json({ error: e.message, code: "grant_refused" });
       }
-      const given = Buffer.from(String(grant.holder_ref)), expected = Buffer.from(firebaseEnrollment.firebaseHolderRef(uid, tenant));
+      const given = Buffer.from(String(grant.holder_ref)), expected = Buffer.from(oidcEnrollment.accountHolderRef(oidc.issuer, sub, tenant));
       if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) return res.status(403).json({ error: "This grant was issued to someone else", code: "grant_not_yours" });
       if (poll?.weighted === true) weight = grant.weight;
     }
   }
   try {
-    return res.json(firebaseEnrollment.enrollFirebase(req.body, uid, PRIVATE_KEY_OBJ, { weight }));
+    return res.json(oidcEnrollment.enrollAccount(req.body, { issuer: oidc.issuer, sub }, PRIVATE_KEY_OBJ, { weight }));
   } catch (error) {
     return res.status(403).json({ error: error.message });
   }
