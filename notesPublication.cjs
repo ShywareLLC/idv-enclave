@@ -25,6 +25,15 @@
 // The release names the issuances it applies (`applied`); the chain checks
 // conservation, that spent ids never return and that notes never change.
 //
+// Committed assets (the asset record's committed: true; core shynotes):
+// a note on the ledger is {commitment, amount_ct, kem_ct}, commitment =
+// amountCommitment(asset, amount, blind). The payee derives blind and the
+// amount's mask from the KEM shared secret (amountKeys). Inputs and outputs
+// carry their openings {amount, blind} to this gate, which checks every
+// commitment and conservation and publishes no opening, except a mint's
+// outputs and a redemption's burned notes (whole notes, no change), whose
+// amounts are public anyway (the issuance says how much).
+//
 // Residual (same as shystore's gate): the relay that forwards an envelope sees
 // the note ids an address spends and the amounts it pays; the ledger does not.
 const crypto = require('node:crypto');
@@ -115,13 +124,31 @@ function holderHash(keys, tenant, asset, identityHash, noteID) {
   return crypto.createHmac('sha256', keys.hash).update(`${identityHash}\0${tenant}\0${asset}\0${noteID}`).digest('hex');
 }
 
-function outputsHash(outputs) {
-  return sha256(outputs.map(o => `${o.amount}:${sha256(String(o.kem_ct))}:${o.owner_hash}:${addressID(o.address || {})}`).join('\n'));
+// A committed asset's output also signs its commitment and masked amount.
+function outputsHash(outputs, committed = false) {
+  return sha256(outputs.map(o => `${o.amount}:${sha256(String(o.kem_ct))}:${o.owner_hash}:${addressID(o.address || {})}` + (committed ? `:${o.commitment}:${o.amount_ct}` : '')).join('\n'));
+}
+
+function amountCommitment(asset, amount, blindHex) {
+  return sha256(`shynotes-amount-v1\0${asset}\0${amount}\0${blindHex}`);
+}
+
+// What payer and payee derive from the KEM shared secret for a committed
+// note: the commitment's blind, and the mask over the 8-byte amount.
+function amountKeys(sharedSecret) {
+  const ss = Buffer.from(sharedSecret);
+  return { blind: sha256(Buffer.concat([Buffer.from('shynotes-blind-v1\0'), ss])),
+    mask: crypto.createHash('sha256').update(Buffer.concat([Buffer.from('shynotes-amount-mask-v1\0'), ss])).digest().subarray(0, 8) };
+}
+function maskAmount(amount, mask) {
+  const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(amount));
+  for (let i = 0; i < 8; i++) b[i] ^= mask[i];
+  return b.toString('base64');
 }
 
 // What the spend keys (pay) and the tenant authority (mint, burn) sign.
-function notesMessage(op, { tenant, asset_id, nonce, beacon_block_hash, issuance_id, input_ids, outputs }) {
-  return Buffer.from(sha256(`shynotes-${op}-v1\0${tenant}\0${asset_id}\0${nonce}\0${beacon_block_hash}\0${issuance_id || ''}\0${(input_ids || []).join(',')}\0${outputsHash(outputs)}`), 'hex');
+function notesMessage(op, { tenant, asset_id, nonce, beacon_block_hash, issuance_id, input_ids, outputs, committed = false }) {
+  return Buffer.from(sha256(`shynotes-${op}-v1\0${tenant}\0${asset_id}\0${nonce}\0${beacon_block_hash}\0${issuance_id || ''}\0${(input_ids || []).join(',')}\0${outputsHash(outputs, committed)}`), 'hex');
 }
 
 function noteID(beaconHash, nonce, index) {
@@ -140,6 +167,8 @@ function admissionFailureCode(error) {
     'Issuance is not pending': 'issuance_not_pending',
     'Invalid authority signature': 'invalid_authority_signature',
     'Value not conserved': 'value_not_conserved',
+    'Invalid opening': 'invalid_opening',
+    'A redemption burns whole published notes': 'redemption_not_whole',
     'Unsupported admission envelope': 'invalid_envelope',
   };
   return Object.hasOwn(codes, error?.message) ? codes[error.message] : 'admission_rejected';
@@ -147,7 +176,8 @@ function admissionFailureCode(error) {
 
 // snapshot: /<tenant>/notes/records/<asset>; issuances: /<tenant>/notes/issuances/<asset>
 // (pending only); authorityKeys: the tenant manifest's governance.authority_keys (hex).
-function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, authorityKeys, beacons }, ctx) {
+// committed: the asset record's committed flag (/<tenant>/notes/asset/<asset>).
+function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, authorityKeys, beacons, committed = false }, ctx) {
   if (!ASSET_ID.test(String(asset_id))) fail('Invalid asset');
   const records = JSON.parse(snapshot.records);
   const period = records.period;
@@ -161,6 +191,8 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
   const authorities = (authorityKeys || []).filter(k => pq.PUB_HEX.test(String(k).toLowerCase())).map(k => pq.publicKeyFromHex(String(k).toLowerCase()));
   const byAuthority = (message, sig) => authorities.some(k => pq.verify(k, message, sig));
   const applied = [];
+  const openings = [];
+  const published = new Set(notes.keys());
   let newEnrollments = 0;
 
   for (const [submissionIndex, envelope] of envelopes.entries()) {
@@ -182,16 +214,19 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
       let outTotal = 0;
       const placed = outputs.map((o, i) => {
         if (!amountOK(o?.amount) || !canonicalBase64(o.kem_ct, KEM_CT_BYTES) || !hex32(o.owner_hash) || !hex32(o.tag)) fail('Invalid note');
+        if (committed && (!hex32(o.blind) || !canonicalBase64(o.amount_ct, 8) || amountCommitment(asset_id, o.amount, o.blind) !== o.commitment)) fail('Invalid opening');
         const holder = checkAddress(o.address, tenant, ctx);
         if (noteOwner(o.address.spend_pub, o.tag) !== o.owner_hash) fail('Invalid note');
         outTotal += o.amount;
         if (outTotal > MAX_SUPPLY) fail('Value not conserved');
-        return { id: ids[i], holder, note: { submission_id: ids[i], payload: { amount: o.amount, kem_ct: o.kem_ct }, owner_hash: o.owner_hash } };
+        const payload = committed ? { commitment: o.commitment, amount_ct: o.amount_ct, kem_ct: o.kem_ct } : { amount: o.amount, kem_ct: o.kem_ct };
+        return { id: ids[i], holder, opening: committed ? { submission_id: ids[i], amount: o.amount, blind: o.blind } : null, note: { submission_id: ids[i], payload, owner_hash: o.owner_hash } };
       });
-      const message = notesMessage(op, { tenant, asset_id, nonce: data.submission_nonce, beacon_block_hash: data.beacon_block_hash, issuance_id: issuanceID, input_ids: inputIDs, outputs });
+      const message = notesMessage(op, { tenant, asset_id, nonce: data.submission_nonce, beacon_block_hash: data.beacon_block_hash, issuance_id: issuanceID, input_ids: inputIDs, outputs, committed });
 
       let inTotal = 0;
       const removed = [];
+      const inputOpenings = [];
       if (op === 'pay') {
         if (!inputs.length || !Array.isArray(data.signatures) || data.signatures.length !== inputs.length) fail('Unsupported admission envelope');
         for (const [k, input] of inputs.entries()) {
@@ -203,7 +238,11 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
           if (!pq.verify(pq.publicKeyFromHex(input.address.spend_pub), message, data.signatures[k])) fail('Invalid spend signature');
           const h = holderHash(ctx.keys, tenant, asset_id, holder, input.note_id);
           if (!holders.has(h)) fail('Does not own the note');
-          inTotal += note.payload.amount;
+          if (committed) {
+            if (!amountOK(input.amount) || !hex32(input.blind) || amountCommitment(asset_id, input.amount, input.blind) !== note.payload.commitment) fail('Invalid opening');
+            inputOpenings.push({ submission_id: input.note_id, amount: input.amount, blind: input.blind });
+            inTotal += input.amount;
+          } else inTotal += note.payload.amount;
           removed.push([input.note_id, h]);
         }
       }
@@ -218,6 +257,12 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
       } else if (op === 'mint') fail('Issuance is not pending');
       if (outTotal !== inTotal + delta) fail('Value not conserved');
       if (op === 'mint' && !outputs.length) fail('Value not conserved');
+      if (committed && issuanceID !== undefined) {
+        // The ledger checks a mint's and a redemption's opened amounts: a
+        // redemption burns notes already on the ledger, whole.
+        if (op === 'pay' && (outputs.length || inputIDs.some(id => !published.has(id)))) fail('A redemption burns whole published notes');
+        openings.push(...(op === 'mint' ? placed.map(p => p.opening) : inputOpenings));
+      }
 
       for (const [id, h] of removed) { notes.delete(id); holders.delete(h); }
       for (const p of placed) {
@@ -238,6 +283,7 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
     new_enrollments: newEnrollments,
   };
   if (applied.length) release.applied = applied;
+  if (openings.length) release.openings = openings;
   return release;
 }
 
@@ -249,5 +295,5 @@ function signNotesRelease(release, privateKey) {
 
 module.exports = {
   RECEIVE_SCOPE, notesKeys, noteOwner, addressID, addressRequestMessage, issueAddress, checkAddress,
-  holderHash, outputsHash, notesMessage, noteID, buildNotesRelease, signNotesRelease, admissionFailureCode,
+  holderHash, outputsHash, notesMessage, amountCommitment, amountKeys, maskAmount, noteID, buildNotesRelease, signNotesRelease, admissionFailureCode,
 };

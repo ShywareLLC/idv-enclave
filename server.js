@@ -1089,10 +1089,11 @@ async function admitNotes(req, res) {
   const rpc = TWO_LIST_LEDGERS[ledger];
   if (!rpc || !TENANT_ID.test(String(tenant)) || typeof scoping_id !== "string" || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(scoping_id) || !Array.isArray(submissions)) return res.status(400).json({ error: "Invalid admission request" });
   try {
-    const [snapshot, issuances, beacons, manifest] = await Promise.all([
-      ledgerQuery(rpc, `/${tenant}/notes/records/${scoping_id}`), ledgerQuery(rpc, `/${tenant}/notes/issuances/${scoping_id}`), ledgerBeacons(rpc), tenantManifest(ledger, tenant)]);
+    const [snapshot, issuances, beacons, manifest, asset] = await Promise.all([
+      ledgerQuery(rpc, `/${tenant}/notes/records/${scoping_id}`), ledgerQuery(rpc, `/${tenant}/notes/issuances/${scoping_id}`), ledgerBeacons(rpc), tenantManifest(ledger, tenant),
+      ledgerQuery(rpc, `/${tenant}/notes/asset/${scoping_id}`)]);
     const release = NOTES.buildNotesRelease({ tenant, asset_id: scoping_id, snapshot, issuances, envelopes: submissions,
-      authorityKeys: manifest?.governance?.authority_keys || [], beacons }, NOTES_CTX);
+      authorityKeys: manifest?.governance?.authority_keys || [], beacons, committed: asset?.committed === true }, NOTES_CTX);
     return res.json(NOTES.signNotesRelease(release, PRIVATE_KEY_OBJ));
   } catch (error) {
     if (Number.isInteger(error.submissionIndex)) {
