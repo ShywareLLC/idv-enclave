@@ -1454,6 +1454,39 @@ app.post("/enroll/oidc", async (req, res) => {
   }
 });
 
+// POST /mail/key {ledger, tenant, mailbox_id, version, id_token}: a mail or
+// key entry's private keys, re-derived for the signed-in account that owns
+// them (mailKeys.cjs). Sealed requests only: Cloudflare terminates TLS in
+// front of this service, so a plain request would show it the ID token and a
+// plain response the keys. Requests opened by the Oblivious HTTP gateway
+// arrive on its loopback-only listener.
+const mailKeys = require("./mailKeys.cjs");
+mailKeys.configureMailKeys(ROOT_SEED);
+app.post("/mail/key", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (req.socket.localPort !== OHTTP_INNER_PORT) return res.status(403).json({ error: "Mailbox keys are served only over Oblivious HTTP", code: "sealed_only" });
+  const { ledger, tenant, mailbox_id: mailboxId, version } = req.body || {};
+  if (!TWO_LIST_LEDGERS[ledger] || !TENANT_ID.test(tenant || "") || !mailKeys.MAILBOX.test(mailboxId || "") || !Number.isInteger(version)) {
+    return res.status(400).json({ error: "Invalid mailbox key request" });
+  }
+  let manifest;
+  try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
+  if (manifest === null) return res.status(404).json({ error: "Unknown tenant" });
+  const oidc = oidcEnrollment.oidcOf(manifest);
+  if (manifest?.identity?.provider !== "none" || !oidc) return res.status(403).json({ error: "This tenant does not anchor mailboxes to a sign-in" });
+  let sub;
+  try {
+    sub = oidcEnrollment.verifyIdToken(req.body.id_token, oidc, await issuerKeys(oidc.issuer));
+  } catch (error) {
+    return res.status(error.message === "Sign-in keys unavailable" ? 503 : 403).json({ error: error.message, code: "account_unproven" });
+  }
+  try {
+    return res.json(mailKeys.mailboxKeys(oidc.issuer, sub, tenant, mailboxId, version));
+  } catch (error) {
+    return res.status(400).json({ error: error.message });
+  }
+});
+
 // POST /attest is installed by voteShareGrants.cjs (installVoteShareRoutes):
 // the device proves its enrolled secret; no Didit session id is accepted.
 
