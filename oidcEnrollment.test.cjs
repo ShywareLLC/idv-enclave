@@ -48,12 +48,12 @@ test('an ID token from the tenant sign-in gives its subject; anything else is re
 });
 
 test('an account enrollment signs the gate message over a keyed identity_hash; the subject never leaves', () => {
-  const scope = 'shychat/chat/room-1', acct = { issuer, sub: 'sub-alice' };
+  const scope = 'shychat/store/room-1', acct = { issuer, sub: 'sub-alice' };
   const out = enrollAccount({ scope, device_pub_key: device }, acct, authority.privateKey);
   assert.ok(crypto.verify(null, enrollmentMessage(device, scope, out.identity_hash), authority.publicKey, Buffer.from(out.idv_attestation_sig, 'base64')));
   assert.equal(JSON.stringify(out).includes('sub-alice'), false);
   assert.equal(enrollAccount({ scope, device_pub_key: device }, acct, authority.privateKey).identity_hash, out.identity_hash);
-  assert.notEqual(enrollAccount({ scope: 'shychat/chat/room-2', device_pub_key: device }, acct, authority.privateKey).identity_hash, out.identity_hash);
+  assert.notEqual(enrollAccount({ scope: 'shychat/store/room-2', device_pub_key: device }, acct, authority.privateKey).identity_hash, out.identity_hash);
   assert.notEqual(enrollAccount({ scope, device_pub_key: device }, { issuer, sub: 'sub-bob' }, authority.privateKey).identity_hash, out.identity_hash);
   // The same subject at another issuer is another account.
   assert.notEqual(enrollAccount({ scope, device_pub_key: device }, { issuer: 'https://securetoken.google.com/p', sub: 'sub-alice' }, authority.privateKey).identity_hash, out.identity_hash);
@@ -93,4 +93,17 @@ test('device secrets: a tenant with a sign-in needs that account\'s ID token; ot
   assert.equal(await check('firebaseUidOfThumbprint', {}), null);
   const down = createAccountCheck({ manifestOf: async () => manifests.oneway, keysFor: async () => { throw new Error('Sign-in keys unavailable'); } });
   await assert.rejects(down('oneway:sub-alice', { id_token: token() }), /unavailable/);
+});
+
+test('a conversation enrolls one message: each has its own unlinkable identity hash', () => {
+  const scope = 'shychat/chat/conv-1', acct = { issuer, sub: 'sub-alice' };
+  const n1 = 'a1'.repeat(32), n2 = 'b2'.repeat(32);
+  const m1 = enrollAccount({ scope, device_pub_key: device, message_nonce: n1 }, acct, authority.privateKey);
+  const m2 = enrollAccount({ scope, device_pub_key: device, message_nonce: n2 }, acct, authority.privateKey);
+  assert.notEqual(m1.identity_hash, m2.identity_hash);
+  assert.equal(enrollAccount({ scope, device_pub_key: device, message_nonce: n1 }, acct, authority.privateKey).identity_hash, m1.identity_hash);
+  assert.ok(crypto.verify(null, enrollmentMessage(device, scope, m1.identity_hash), authority.publicKey, Buffer.from(m1.idv_attestation_sig, 'base64')));
+  assert.throws(() => enrollAccount({ scope, device_pub_key: device }, acct, authority.privateKey), /message_nonce/);
+  assert.throws(() => enrollAccount({ scope, device_pub_key: device, message_nonce: 'zz' }, acct, authority.privateKey), /message_nonce/);
+  assert.throws(() => enrollAccount({ scope: 'shychat/store/b', device_pub_key: device, message_nonce: n1 }, acct, authority.privateKey), /only for chat/);
 });

@@ -43,9 +43,13 @@ function walletIdentityHashOf(address, scope) {
 // A sign-in account's entry (oidcEnrollment.cjs), for a tenant that verifies
 // no one: HMAC under its own derived key over issuer, subject and scope. The
 // subject never leaves the enclave.
-function accountIdentityHashOf(issuer, sub, scope) {
+// messageNonce: chat only. Each message is its own enrollment, so one account's
+// messages in a conversation carry unlinkable identity hashes (List 2 holds
+// one entry per message, not per member).
+function accountIdentityHashOf(issuer, sub, scope, messageNonce) {
   if (!accountKey) throw new Error("identity hash key not configured");
-  return crypto.createHmac("sha256", accountKey).update(`${issuer}\n${sub}\n${scope}`, "utf8").digest("hex");
+  const input = `${issuer}\n${sub}\n${scope}` + (messageNonce === undefined ? "" : `\n${messageNonce}`);
+  return crypto.createHmac("sha256", accountKey).update(input, "utf8").digest("hex");
 }
 
 module.exports = { configureIdentityHash, identityHashOf, walletIdentityHashOf, accountIdentityHashOf };
