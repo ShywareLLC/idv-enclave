@@ -143,6 +143,8 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
     if (!Array.isArray(choices) || new Set(choices).size !== choices.length || choices.some(choice => !poll.options.includes(choice)) || (choices.length && poll.voting_method === 'plurality' && choices.length !== 1)) fail('Invalid choices');
     const ballotID = hash(Buffer.concat([Buffer.from(data.beacon_block_hash, 'hex'), Buffer.from(nonce, 'hex')]));
     let owner = hash('partition-migration-auth:' + data.voter_pub_key + ':' + poll.poll_id);
+    // Who owns the record this envelope writes, when not the owner it proves.
+    let recordOwner = null;
     if (envelope.type === 6 && !data.recovery_authorization) {
       const recovered = recoveredDevices.find(device => device.identity_hash === data.identity_hash && device.voter_pub_key === data.voter_pub_key);
       const target = ballots.get(data.old_submission_id) || ballots.get(ballotID);
@@ -153,6 +155,9 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
       require('./recoveryAuthorizations.cjs').verifyRecoveryApproval(data, data.recovery_authorization, authorityPublicKey, reconciliationKey, now);
       const previous = ballots.get(data.old_submission_id) || ballots.get(ballotID);
       if (!previous) fail('Recovery target is absent');
+      // On a sealed poll the recovered ballot passes to the approved new key:
+      // the old key is gone, and only the owner's key can reveal while paused.
+      if (sealed) recordOwner = owner;
       owner = previous.voter_pub_key_hash;
     }
     // What the ballot says: its choices, or on a sealed poll its commitment.
@@ -170,7 +175,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
       newEnrollments++;
     } else {
       const existing = ballots.get(ballotID);
-      if (directed && existing && participants.has(data.identity_hash) && existing.voter_pub_key_hash === owner && sameDirection(existing) && sameWeight(existing, weighted, data)) continue;
+      if (directed && existing && participants.has(data.identity_hash) && existing.voter_pub_key_hash === (recordOwner || owner) && sameDirection(existing) && sameWeight(existing, weighted, data)) continue;
       const old = ballots.get(data.old_submission_id);
       if (!directed && !old && !participants.has(data.identity_hash)) continue;
       if (!old || old.voter_pub_key_hash !== owner || !participants.has(data.identity_hash)) fail('Update does not own an active ballot');
@@ -178,7 +183,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
       ballots.delete(data.old_submission_id);
       if (!directed) { participants.delete(data.identity_hash); continue; }
     }
-    const record = { ballot_id: ballotID, choices: [...choices], ...(weighted ? { weight: data.weight } : {}), voter_pub_key_hash: owner, ...(sealed ? { commitment } : {}) };
+    const record = { ballot_id: ballotID, choices: [...choices], ...(weighted ? { weight: data.weight } : {}), voter_pub_key_hash: recordOwner || owner, ...(sealed ? { commitment } : {}) };
     ballots.set(ballotID, record);
     participants.set(data.identity_hash, { identity_hash: data.identity_hash });
     } catch (error) { error.submissionIndex = submissionIndex; throw error; }

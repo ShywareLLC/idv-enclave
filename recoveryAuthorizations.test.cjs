@@ -55,3 +55,35 @@ test('the recovery approvals are ML-DSA-65 signatures by the two keys', () => {
   const byEnclave = { ...a, reconciliation_signature: crypto.sign(null, d, identity.privateKey).toString('base64') };
   assert.throws(() => verifyRecoveryApproval(data, byEnclave, identity.publicKey, reconcile.publicKey, 100), /co-authorization/);
 });
+test('sealed poll: a recovered ballot passes to the approved new key, which alone can reveal it while paused',()=>{
+ const {sealedCommitment,sealedSigMessage,revealSigMessage}=require('./separatedPublication.cjs');
+ const sealedPoll={...poll,sealed:true};
+ const snap=(ballots,p=sealedPoll)=>{const records=JSON.stringify({contract:'shyvoting-inspection-v1',poll:p,votes:ballots,voters:[{identity_hash:voterID}]});return{records,records_root:hash('shyvoting-state-v2:poll:poll\0'+records)}};
+ const oldCommit=sealedCommitment('poll',['yes'],'1'.repeat(64));
+ const before=[{ballot_id:'0'.repeat(64),choices:[],voter_pub_key_hash:originalOwner,commitment:oldCommit}];
+ // The device lost the original key: it recommits under a new one, with the enclave's approval and the RA's co-signature.
+ const salt='2'.repeat(64),commitment=sealedCommitment('poll',['no'],salt),nonce='a'.repeat(64),p=pub(replacement);
+ const change={type:6,data:{scoping_id:'poll',identity_hash:voterID,old_submission_id:'0'.repeat(64),new_submission_nonce:nonce,new_choices:[],commitment,
+  beacon_block_hash:beacon,beacon_block_height:1,voter_pub_key:p,
+  voter_sig:crypto.sign(null,Buffer.from(sealedSigMessage(6,nonce,'poll',commitment)),replacement.privateKey).toString('base64'),
+  idv_attestation_sig:crypto.sign(null,crypto.createHash('sha256').update(p+'poll'+voterID).digest(),identity.privateKey).toString('base64')}};
+ assert.throws(()=>buildSeparatedRelease(snap(before),[change],identity.publicKey,{'1':beacon},100),/own/);
+ change.data.recovery_authorization=approval(change.data);
+ const next=buildSeparatedRelease(snap(before),[change],identity.publicKey,{'1':beacon},100,reconcile.publicKey);
+ const newOwner=hash('partition-migration-auth:'+p+':poll');
+ assert.equal(next.ballots.length,1);assert.equal(next.ballots[0].voter_pub_key_hash,newOwner);assert.equal(next.ballots[0].commitment,commitment);
+ assert.equal(next.new_enrollments,0);
+ // A retry of the same envelope is idempotent.
+ assert.deepEqual(buildSeparatedRelease(snap(next.ballots),[change],identity.publicKey,{'1':beacon},100,reconcile.publicKey).ballots,next.ballots);
+ // Paused: the new key reveals; the lost key could not.
+ const id=next.ballots[0].ballot_id,paused=snap(next.ballots,{...sealedPoll,status:'closed'});
+ const reveal=(key,choices,s)=>({type:8,data:{scoping_id:'poll',old_submission_id:id,choices,salt:s,voter_pub_key:pub(key),submission_nonce:'e'.repeat(64),beacon_block_hash:beacon,beacon_block_height:1,
+  voter_sig:crypto.sign(null,Buffer.from(revealSigMessage(id,'poll',choices,s)),key.privateKey).toString('base64')}});
+ assert.throws(()=>buildSeparatedRelease(paused,[reveal(original,['no'],salt)],identity.publicKey,{'1':beacon},100),/own/);
+ const opened=buildSeparatedRelease(paused,[reveal(replacement,['no'],salt)],identity.publicKey,{'1':beacon},100);
+ assert.deepEqual(opened.ballots[0].choices,['no']);
+ // An unsealed poll keeps the original owner (Thumbprint's behavior, unchanged).
+ const plain=update(replacement,'old','b'.repeat(64),['no']);plain.data.recovery_authorization=approval(plain.data);
+ const kept=buildSeparatedRelease(state([{ballot_id:'old',choices:['yes'],voter_pub_key_hash:originalOwner}]),[plain],identity.publicKey,{'1':beacon},100,reconcile.publicKey);
+ assert.equal(kept.ballots[0].voter_pub_key_hash,originalOwner);
+});
