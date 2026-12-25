@@ -13,6 +13,9 @@
 //   via "wallet"  (POST /enroll/wallet: the wallet signed the enrollment)
 //     wallet tenants   voting polls, store/chat/wire entries, "<tenant>/notes/receive", and
 //                      "<tenant>/recovery/holder" (the holder_ref a grant names)
+//   via "firebase" (POST /enroll/firebase: a Firebase ID token the enclave verified)
+//     firebase tenants voting polls, store and chat entries, "<tenant>/notes/receive" and
+//                      "<tenant>/recovery/holder" (one entry per account, not per person)
 //
 // No path attests another provider's working scopes, so a person enrolled one
 // way cannot hold a second entry in a scope through the other.
@@ -28,6 +31,9 @@ const POLICY = {
   },
   wallet: {
     wallet: (core, id) => ["voting", "store", "chat", "wire"].includes(core) || RECEIVE(core, id) || RECOVERY(core, id),
+  },
+  firebase: {
+    firebase: (core, id) => ["voting", "store", "chat"].includes(core) || RECEIVE(core, id) || RECOVERY(core, id),
   },
 };
 const CORES = ["store", "chat", "recovery", "voting", "notes"];

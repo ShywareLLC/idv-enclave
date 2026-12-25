@@ -11,7 +11,7 @@ function run(method, path) {
 }
 
 test("browser routes get CORS; preflight ends with 204", () => {
-  for (const p of ["/attest", "/device-secret/enroll", "/enroll/wallet", "/identus/presentation-request", "/identus/attest"]) {
+  for (const p of ["/attest", "/device-secret/enroll", "/enroll/wallet", "/enroll/firebase", "/identus/presentation-request", "/identus/attest"]) {
     const pre = run("OPTIONS", p);
     assert.equal(pre.res.status, 204); assert.equal(pre.nexted, false);
     assert.equal(pre.res.headers["Access-Control-Allow-Origin"], "*");

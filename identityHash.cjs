@@ -15,12 +15,14 @@ const crypto = require("node:crypto");
 
 let hmacKey = null;
 let walletKey = null;
+let firebaseKey = null;
 
 /// Called once at startup with the enclave's 32-byte root seed.
 function configureIdentityHash(seed) {
   if (!Buffer.isBuffer(seed) || seed.length !== 32) throw new Error("identity hash: a 32-byte root seed is required");
   hmacKey = Buffer.from(crypto.hkdfSync("sha256", seed, Buffer.alloc(0), Buffer.from("shyware-identity-hash-v2", "utf8"), 32));
   walletKey = Buffer.from(crypto.hkdfSync("sha256", seed, Buffer.alloc(0), Buffer.from("shyware-wallet-identity-hash-v2", "utf8"), 32));
+  firebaseKey = Buffer.from(crypto.hkdfSync("sha256", seed, Buffer.alloc(0), Buffer.from("shyware-firebase-identity-hash-v2", "utf8"), 32));
 }
 
 function identityHashOf(documentKey, pollId) {
@@ -38,4 +40,11 @@ function walletIdentityHashOf(address, scope) {
   return crypto.createHmac("sha256", walletKey).update(`${String(address).toLowerCase()}\n${scope}`, "utf8").digest("hex");
 }
 
-module.exports = { configureIdentityHash, identityHashOf, walletIdentityHashOf };
+// A Firebase-enrolled participant's entry (firebaseEnrollment.cjs): HMAC under
+// its own derived key over uid + "\n" + scope. The uid never leaves the enclave.
+function firebaseIdentityHashOf(uid, scope) {
+  if (!firebaseKey) throw new Error("identity hash key not configured");
+  return crypto.createHmac("sha256", firebaseKey).update(`${uid}\n${scope}`, "utf8").digest("hex");
+}
+
+module.exports = { configureIdentityHash, identityHashOf, walletIdentityHashOf, firebaseIdentityHashOf };

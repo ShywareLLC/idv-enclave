@@ -1389,6 +1389,59 @@ app.post("/enroll/wallet", async (req, res) => {
   }
 });
 
+// POST /enroll/firebase {ledger, scope, device_pub_key, id_token, grant?}: for
+// tenants whose on-chain manifest names the firebase provider. The enclave
+// verifies the ID token against Google's keys for the manifest's
+// identity.firebase_project_id; the uid stays here. Self-authenticating like
+// /attest; browsers enroll directly (browserCors.cjs). Polls as for wallet
+// tenants: the poll must exist, authority keys gate it by grant (whose
+// holder_ref is this account's "<tenant>/recovery/holder" identity), and a
+// weighted poll binds the grant's weight.
+const firebaseEnrollment = require("./firebaseEnrollment.cjs");
+const firebaseKeys = firebaseEnrollment.createJwksCache();
+app.post("/enroll/firebase", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const { ledger, scope } = req.body || {};
+  const [tenant, core, id, extra] = typeof scope === "string" ? scope.split("/") : [];
+  if (!TWO_LIST_LEDGERS[ledger] || !TENANT_ID.test(tenant || "") || extra !== undefined) return res.status(400).json({ error: "Invalid enrollment request" });
+  let manifest;
+  try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
+  if (manifest === null) return res.status(404).json({ error: "Unknown tenant" });
+  if (manifest?.identity?.provider !== "firebase") return res.status(403).json({ error: "This tenant does not use Firebase identity" });
+  if (!scopeAllowed("firebase", core, id, "firebase")) return res.status(403).json({ error: "This tenant's identity provider does not use this scope", code: "scope_refused" });
+  let uid;
+  try {
+    uid = firebaseEnrollment.verifyIdToken(req.body.id_token, manifest.identity.firebase_project_id, await firebaseKeys());
+  } catch (error) {
+    return res.status(error.message === "Firebase signing keys unavailable" ? 503 : 403).json({ error: error.message, code: "firebase_refused" });
+  }
+  let weight;
+  if (core === "voting") {
+    let poll;
+    try { poll = await ledgerQuery(TWO_LIST_LEDGERS[ledger], `/${tenant}/voting/poll/${id}`); } catch (e) {
+      return e.notFound ? res.status(403).json({ error: "No such poll in this tenant", code: "scope_refused" }) : res.status(503).json({ error: "Ledger unavailable" });
+    }
+    const authorityKeys = manifest?.governance?.authority_keys || [];
+    if (authorityKeys.length || poll?.weighted === true) {
+      const { grantFor } = require("./tenantGrants.cjs");
+      let grant;
+      try {
+        grant = grantFor(req.body.grant, { tenant, scope, authorityKeys, weighted: poll?.weighted === true });
+      } catch (e) {
+        return res.status(403).json({ error: e.message, code: "grant_refused" });
+      }
+      const given = Buffer.from(String(grant.holder_ref)), expected = Buffer.from(firebaseEnrollment.firebaseHolderRef(uid, tenant));
+      if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) return res.status(403).json({ error: "This grant was issued to someone else", code: "grant_not_yours" });
+      if (poll?.weighted === true) weight = grant.weight;
+    }
+  }
+  try {
+    return res.json(firebaseEnrollment.enrollFirebase(req.body, uid, PRIVATE_KEY_OBJ, { weight }));
+  } catch (error) {
+    return res.status(403).json({ error: error.message });
+  }
+});
+
 // POST /attest is installed by voteShareGrants.cjs (installVoteShareRoutes):
 // the device proves its enrolled secret; no Didit session id is accepted.
 
