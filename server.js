@@ -1487,6 +1487,51 @@ app.post("/mail/key", async (req, res) => {
   }
 });
 
+// Values re-derived from the sign-in for any tenant that names auth.oidc
+// (ownerKeys.cjs): nothing is stored on the device or the consumer's server.
+const ownerKeys = require("./ownerKeys.cjs");
+ownerKeys.configureOwnerKeys(ROOT_SEED);
+async function signedInAccount(req, res, tenant, ledger) {
+  if (!TWO_LIST_LEDGERS[ledger] || !TENANT_ID.test(tenant || "")) { res.status(400).json({ error: "Invalid request" }); return null; }
+  let manifest;
+  try { manifest = await tenantManifest(ledger, tenant); } catch { res.status(503).json({ error: "Ledger unavailable" }); return null; }
+  if (manifest === null) { res.status(404).json({ error: "Unknown tenant" }); return null; }
+  const oidc = oidcEnrollment.oidcOf(manifest);
+  if (!oidc) { res.status(403).json({ error: "This tenant names no sign-in (auth.oidc)" }); return null; }
+  try {
+    return { issuer: oidc.issuer, sub: oidcEnrollment.verifyIdToken(req.body.id_token, oidc, await issuerKeys(oidc.issuer)) };
+  } catch (error) {
+    res.status(error.message === "Sign-in keys unavailable" ? 503 : 403).json({ error: error.message, code: "account_unproven" });
+    return null;
+  }
+}
+
+// POST /owner/tag {ledger, tenant, purpose, id_token}: the signed-in account's
+// owner tag for one purpose. A consumer's server forwards its user's ID token
+// to check or mark ownership one request at a time; it can't compute a tag
+// for any account that isn't presenting a token.
+app.post("/owner/tag", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const { ledger, tenant, purpose } = req.body || {};
+  if (!ownerKeys.LABEL.test(purpose || "")) return res.status(400).json({ error: "Invalid purpose" });
+  const acct = await signedInAccount(req, res, tenant, ledger);
+  if (!acct) return;
+  return res.json({ tag: ownerKeys.ownerTag(acct.issuer, acct.sub, tenant, purpose) });
+});
+
+// POST /cam/stream-key {ledger, tenant, channel_id, stream_nonce, id_token}: a
+// shycam creator stream's key seed, re-derived for the account that registered
+// it, on any device. Sealed requests only (a private key), as /mail/key.
+app.post("/cam/stream-key", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (req.socket.localPort !== OHTTP_INNER_PORT) return res.status(403).json({ error: "Stream keys are served only over Oblivious HTTP", code: "sealed_only" });
+  const { ledger, tenant, channel_id: channelId, stream_nonce: streamNonce } = req.body || {};
+  if (!ownerKeys.LABEL.test(channelId || "") || !ownerKeys.HEX32.test(streamNonce || "")) return res.status(400).json({ error: "Invalid stream key request" });
+  const acct = await signedInAccount(req, res, tenant, ledger);
+  if (!acct) return;
+  return res.json({ seed: ownerKeys.streamSeed(acct.issuer, acct.sub, tenant, channelId, streamNonce) });
+});
+
 // POST /attest is installed by voteShareGrants.cjs (installVoteShareRoutes):
 // the device proves its enrolled secret; no Didit session id is accepted.
 
