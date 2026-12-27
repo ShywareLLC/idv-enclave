@@ -112,3 +112,33 @@ test('chat: a mailbox release is shychat\'s, signed for its own domain', () => {
   assert.throws(() => buildTwoListRelease({ core: 'chat', tenant: 'keybox', snapshot, submissions: [participant('bob').envelope('submit', { sealed: 'x' })],
     authorityPublicKey: enclave.publicKey, beacons }), /./, 'a store enrollment is worthless for a mailbox');
 });
+
+test('cam: a stream registration names its own device key, only adds, and is shycam\'s', () => {
+  const records = JSON.stringify({ contract: 'shycam-records-v1',
+    period: { period_id: 'vault', domain_type: 'shycam', start_time: 1, status: 'open', created_at: 1 }, submissions: [], participants: [] });
+  const snapshot = { records, records_root: recordsRoot('shycam', 'vault', records) };
+  const scope = 'pass/cam/vault';
+  const build = submissions => buildTwoListRelease({ core: 'cam', tenant: 'pass', snapshot, submissions, authorityPublicKey: enclave.publicKey, beacons });
+  const alice = participant('alice', scope, scope);
+  const keyHash = sha(Buffer.from(alice.d.pub, 'hex'));
+  const release = build([alice.envelope('submit', { stream_key: keyHash, kind: 'live' })]);
+  assert.equal(release.contract, 'shycam-separated-release-v1');
+  assert.deepEqual(release.submissions[0].payload, { stream_key: keyHash, kind: 'live' });
+  const signed = signTwoListRelease('cam', release, enclave.privateKey);
+  assert.equal(signed.type, 2);
+  const message = crypto.createHash('sha256').update('shycam-separated-release-v1\0').update(JSON.stringify(signed.data)).digest();
+  assert.ok(crypto.verify(null, message, enclave.publicKey, Buffer.from(signed.signature, 'base64')));
+
+  // Another key's hash, an unknown kind, or extra fields are refused.
+  assert.throws(() => build([alice.envelope('submit', { stream_key: sha('other key'), kind: 'live' })]), /Invalid payload/);
+  assert.throws(() => build([alice.envelope('submit', { stream_key: keyHash, kind: 'radio' })]), /Invalid payload/);
+  assert.throws(() => build([alice.envelope('submit', { stream_key: keyHash, kind: 'live', title: 'x' })]), /Invalid payload/);
+  // A registration is never replaced or withdrawn.
+  const after = snapshotOf(release.submissions, release.participants);
+  const asCam = { records: after.records.replaceAll('shystore', 'shycam') };
+  asCam.records_root = recordsRoot('shycam', 'vault', asCam.records);
+  assert.throws(() => buildTwoListRelease({ core: 'cam', tenant: 'pass', snapshot: asCam, authorityPublicKey: enclave.publicKey, beacons,
+    submissions: [alice.envelope('withdraw', null, { old_submission_id: release.submissions[0].submission_id })] }), /Unsupported admission envelope/);
+  // A store enrollment is worthless for a channel.
+  assert.throws(() => build([participant('bob').envelope('submit', { stream_key: keyHash, kind: 'live' })]), /./);
+});

@@ -1,4 +1,4 @@
-// The admission gate for two-list cores (shystore, shychat): the
+// The admission gate for two-list cores (shystore, shychat, shycam): the
 // generic form of buildSeparatedRelease (separatedPublication.cjs), which stays
 // voting's own and unchanged. Core counterpart: ShywareLLC/core
 // protocol/submission/release.go.
@@ -15,7 +15,21 @@
 const crypto = require('node:crypto');
 const pq = require('./pqKey.cjs');
 
-const DOMAINS = { store: { domain: 'shystore', txType: 8 }, chat: { domain: 'shychat', txType: 7 } };
+// cam: a creator channel's stream registrations (core domain/state/shycam).
+// They only add (op submit), and the registered stream key is the enrolled
+// device key, so the stream's records are signed by the key the gate admitted.
+const DOMAINS = {
+  store: { domain: 'shystore', txType: 8 },
+  chat: { domain: 'shychat', txType: 7 },
+  cam: {
+    domain: 'shycam', txType: 2, ops: ['submit'],
+    checkPayload(payload, devicePubKey) {
+      const keys = Object.keys(payload).sort().join(',');
+      if (keys !== 'kind,stream_key' || !['live', 'upload'].includes(payload.kind)
+        || payload.stream_key !== sha256(Buffer.from(devicePubKey, 'hex'))) fail('Invalid payload');
+    },
+  },
+};
 const MAX_PAYLOAD_BYTES = 64 * 1024;
 const hex32 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -68,7 +82,7 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
   for (const [submissionIndex, envelope] of submissions.entries()) {
     try {
       const { op, data } = envelope || {};
-      if (!['submit', 'replace', 'withdraw'].includes(op) || data?.scoping_id !== scopingID) fail('Unsupported admission envelope');
+      if (!(spec.ops || ['submit', 'replace', 'withdraw']).includes(op) || data?.scoping_id !== scopingID) fail('Unsupported admission envelope');
       if (!deviceKey(data.device_pub_key) || !hex32(data.identity_hash)) fail('Invalid enrollment identity or device key');
       if (!hex32(data.submission_nonce) || !hex32(data.beacon_block_hash) || beacons[String(data.beacon_block_height)] !== data.beacon_block_hash) fail('Invalid nonce or stale ledger beacon');
       const payloadJSON = op === 'withdraw' ? null : data.payload_json;
@@ -77,6 +91,7 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
         if (typeof payloadJSON !== 'string' || Buffer.byteLength(payloadJSON) > MAX_PAYLOAD_BYTES) fail('Invalid payload');
         try { payload = JSON.parse(payloadJSON); } catch { fail('Invalid payload'); }
         if (payload === null || typeof payload !== 'object') fail('Invalid payload');
+        if (spec.checkPayload) spec.checkPayload(payload, data.device_pub_key);
       }
       const message = deviceMessage(op, data.submission_nonce, scope, payloadJSON);
       if (!pq.verify(pq.publicKeyFromHex(data.device_pub_key), message, data.device_sig)) fail('Invalid device signature');

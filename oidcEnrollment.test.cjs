@@ -107,3 +107,11 @@ test('a conversation enrolls one message: each has its own unlinkable identity h
   assert.throws(() => enrollAccount({ scope, device_pub_key: device, message_nonce: 'zz' }, acct, authority.privateKey), /message_nonce/);
   assert.throws(() => enrollAccount({ scope: 'shychat/store/b', device_pub_key: device, message_nonce: n1 }, acct, authority.privateKey), /only for chat/);
 });
+
+test('a channel enrolls one stream, as a conversation enrolls one message', () => {
+  const scope = 'pass/cam/live', acct = { issuer, sub: 'sub-alice' };
+  const a = enrollAccount({ scope, device_pub_key: device, message_nonce: 'c3'.repeat(32) }, acct, authority.privateKey);
+  const b = enrollAccount({ scope, device_pub_key: device, message_nonce: 'd4'.repeat(32) }, acct, authority.privateKey);
+  assert.notEqual(a.identity_hash, b.identity_hash);
+  assert.throws(() => enrollAccount({ scope, device_pub_key: device }, acct, authority.privateKey), /message_nonce/);
+});

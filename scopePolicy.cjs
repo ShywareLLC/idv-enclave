@@ -4,7 +4,7 @@
 // identity provider and by the path asking (the evidence it holds):
 //
 //   via "didit"   (POST /attest: a device enrolled from a Didit verification)
-//     didit tenants    voting polls, store and chat entries, "<tenant>/notes/receive"
+//     didit tenants    voting polls, store, chat and cam entries, "<tenant>/notes/receive"
 //                      (a wire notes receive address) and "<tenant>/recovery/holder"
 //     identus tenants  "<tenant>/recovery/holder" only: Didit re-verification
 //                      is how a holder gets a credential re-issued
@@ -15,7 +15,7 @@
 //                      "<tenant>/recovery/holder" (the holder_ref a grant names)
 //   via "oidc"    (POST /enroll/oidc: the account's ID token, from the tenant's
 //                  auth.oidc sign-in, which the enclave verified)
-//     none tenants     voting polls, store and chat entries, "<tenant>/notes/receive" and
+//     none tenants     voting polls, store, chat and cam entries, "<tenant>/notes/receive" and
 //                      "<tenant>/recovery/holder" (one entry per account, not per person)
 //
 // No path attests another provider's working scopes, so a person enrolled one
@@ -24,7 +24,7 @@ const RECOVERY = (core, id) => core === "recovery" && id === "holder";
 const RECEIVE = (core, id) => core === "notes" && id === "receive";
 const POLICY = {
   didit: {
-    didit: (core, id) => ["voting", "store", "chat"].includes(core) || RECEIVE(core, id) || RECOVERY(core, id),
+    didit: (core, id) => ["voting", "store", "chat", "cam"].includes(core) || RECEIVE(core, id) || RECOVERY(core, id),
     identus: RECOVERY,
   },
   identus: {
@@ -34,10 +34,10 @@ const POLICY = {
     wallet: (core, id) => ["voting", "store", "chat", "wire"].includes(core) || RECEIVE(core, id) || RECOVERY(core, id),
   },
   oidc: {
-    none: (core, id) => ["voting", "store", "chat"].includes(core) || RECEIVE(core, id) || RECOVERY(core, id),
+    none: (core, id) => ["voting", "store", "chat", "cam"].includes(core) || RECEIVE(core, id) || RECOVERY(core, id),
   },
 };
-const CORES = ["store", "chat", "recovery", "voting", "notes"];
+const CORES = ["store", "chat", "recovery", "voting", "notes", "cam"];
 
 function scopeAllowed(provider, core, id, via = "didit") {
   const byPath = Object.hasOwn(POLICY, via) ? POLICY[via] : null;

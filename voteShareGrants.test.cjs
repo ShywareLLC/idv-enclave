@@ -197,3 +197,17 @@ test("a ballot key is ML-DSA-65: the MAC covers it, the enclave signs it with it
   const ed = crypto.generateKeyPairSync("ed25519").publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
   assert.equal((await call("/attest", ballot(ed))).status, 400, "an Ed25519 ballot key");
 });
+
+test("a channel enrolls one stream: each stream_nonce gives its own identity hash", async () => {
+  const { call } = setup({ checkScope: async () => null });
+  const enrolled = (await call("/device-secret/enroll", { session_id: "s1", user_id: "alice", enrollment_secret: ENROLL_SECRET })).body;
+  const scope = "pass/cam/live";
+  const s1 = await call("/attest", attestBody(enrolled, scope, { stream_nonce: "a1".repeat(32) }));
+  const s2 = await call("/attest", attestBody(enrolled, scope, { stream_nonce: "b2".repeat(32) }));
+  assert.equal(s1.status, 200);
+  assert.notEqual(s1.body.identity_hash, s2.body.identity_hash, "one creator's streams are unlinkable");
+  const digest = crypto.createHash("sha256").update(devicePub + scope + s1.body.identity_hash).digest();
+  assert.ok(crypto.verify(null, digest, enclave.publicKey, Buffer.from(s1.body.idv_attestation_sig, "hex")));
+  assert.equal((await call("/attest", attestBody(enrolled, scope))).status, 400, "a channel needs a stream nonce");
+  assert.equal((await call("/attest", attestBody(enrolled, "pass/store/b", { stream_nonce: "a1".repeat(32) }))).status, 400, "only cam takes one");
+});

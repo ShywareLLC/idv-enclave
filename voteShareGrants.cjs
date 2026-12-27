@@ -309,7 +309,14 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
   app.post("/attest", async (req, res) => {
     res.set("Cache-Control", "no-store");
     const timestamp = new Date(now()).toISOString();
-    const { user_id, device_id, voter_pub_key, poll_id, timestamp: requestedAt, mac, identity_key } = req.body || {};
+    const { user_id, device_id, voter_pub_key, poll_id, timestamp: requestedAt, mac, identity_key, stream_nonce } = req.body || {};
+    // A cam scope (a channel) enrolls one stream: stream_nonce (32-byte hex,
+    // fresh per stream, with a fresh stream key) goes into the identity hash,
+    // so one creator's streams are not linkable to each other on the ledger.
+    const cam = typeof poll_id === "string" && poll_id.split("/")[1] === "cam";
+    if (cam ? !/^[0-9a-f]{64}$/.test(stream_nonce || "") : stream_nonce !== undefined) {
+      return res.status(400).json({ error: cam ? "A channel enrolls one stream: stream_nonce (32-byte hex) is required" : "stream_nonce is only for cam" });
+    }
     if (typeof user_id !== "string" || !UID.test(user_id) || typeof device_id !== "string" || !DEVICE_ID.test(device_id)
         || typeof voter_pub_key !== "string" || !PUB_HEX.test(voter_pub_key) || typeof poll_id !== "string" || !poll_id || poll_id.length > 128
         || typeof mac !== "string" || !MAC_HEX.test(mac) || typeof identity_key !== "string" || !KEY_HEX.test(identity_key)
@@ -336,7 +343,7 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
       await logAttest({ timestamp, poll_id, outcome: "identity_key_failed", httpStatus: 403 });
       return res.status(403).json({ error: "Identity key doesn't match this device", code: "device_not_enrolled" });
     }
-    const identityHash = identityHashOf(documentKey, poll_id);
+    const identityHash = identityHashOf(documentKey, cam ? `${poll_id}\n${stream_nonce}` : poll_id);
     db.prepare("INSERT OR IGNORE INTO authorized_vote_devices(poll_id,identity_hash,voter_pub_key) VALUES (?,?,?)").run(poll_id, identityHash, voter_pub_key);
     const digest = crypto.createHash("sha256").update(Buffer.from(`${voter_pub_key}${poll_id}${identityHash}`, "utf8")).digest();
     const signature = crypto.sign(null, digest, privateKey);
