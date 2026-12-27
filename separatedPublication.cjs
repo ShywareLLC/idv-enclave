@@ -53,6 +53,8 @@ function admissionFailureCode(error) {
     'Reveal only while the poll is paused': 'reveal_not_paused',
     'Reveal target is absent': 'reveal_target_absent',
     'Reveal does not match the commitment': 'reveal_mismatch',
+    'Invalid membership proof': 'invalid_membership_proof',
+    'Duplicate membership tag': 'duplicate_membership_tag',
   };
   return Object.hasOwn(codes, error?.message) ? codes[error.message] : 'admission_rejected';
 }
@@ -85,6 +87,10 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
   const enrollmentScope = options.enrollmentScope || poll?.poll_id;
   const weighted = poll?.weighted === true;
   const sealed = poll?.sealed === true;
+  // A zk poll's cast carries a membership proof (core domain/state/membership.go):
+  // the chain verifies it; the gate checks its shape and passes it through.
+  const zk = poll?.zk === true;
+  const tags = new Set();
   const open = !(poll?.status === 'closed' || now < poll?.start_time || (poll?.end_time > 0 && now >= poll?.end_time));
   // A paused poll takes removals, and on a sealed poll reveals (type 8) only.
   const revealBatch = sealed && Array.isArray(submissions) && submissions.length > 0 && submissions.every(envelope => envelope?.type === 8);
@@ -128,6 +134,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
       continue;
     }
     if (![2, 6].includes(envelope.type) || data?.scoping_id !== poll.poll_id) fail('Unsupported admission envelope');
+    if (data.membership !== undefined && (!zk || envelope.type !== 2)) fail('Unsupported admission envelope');
     if (!voterKey(data.voter_pub_key) || !hex32(data.identity_hash)) fail('Invalid enrollment identity or device key');
     if (restricted.has(data.identity_hash)) fail('Participant is restricted by the eligibility authority');
     const nonce = envelope.type === 2 ? data.submission_nonce : data.new_submission_nonce;
@@ -183,8 +190,16 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
         if (usedSessions.has(data.didit_session_id)) fail('Repeated verification session within a batch');
         usedSessions.add(data.didit_session_id);
       }
+      let membership;
+      if (zk) {
+        const m = data.membership || {};
+        if (!hex32(m.root) || !hex32(m.tag) || typeof m.proof !== 'string' || !m.proof.length || m.proof.length > 350000 || !/^[A-Za-z0-9+/]+=*$/.test(m.proof)) fail('Invalid membership proof');
+        if (tags.has(m.tag)) fail('Duplicate membership tag');
+        tags.add(m.tag);
+        membership = { root: m.root, tag: m.tag, proof: m.proof };
+      }
       newEnrollments++;
-      proof(2, data, { ballot_id: ballotID, ...change });
+      proof(2, data, { ballot_id: ballotID, ...change, ...(membership ? { membership } : {}) });
     } else {
       const existing = ballots.get(ballotID);
       if (directed && existing && participants.has(data.identity_hash) && existing.voter_pub_key_hash === (recordOwner || owner) && sameDirection(existing) && sameWeight(existing, weighted, data)) continue;

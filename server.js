@@ -885,6 +885,7 @@ app.post("/publication/admit", async (req, res) => {
   const auth = req.get("authorization") || "";
   if (!PUBLICATION_ADMISSION_SECRET || !timingSafeEqual(auth.startsWith("Bearer ") ? auth.slice(7) : "", PUBLICATION_ADMISSION_SECRET)) return res.status(401).json({ error: "unauthorized" });
   // Two-list cores (shystore, ...): same gate, generic builder; voting below is unchanged.
+  if (req.body?.membership === true) return admitMembership(req, res);
   if (req.body?.core !== undefined) return admitTwoList(req, res);
   const { poll_id, submissions } = req.body || {};
   if (typeof poll_id !== "string" || !poll_id || !Array.isArray(submissions) || !RELAY_BASE_URL) return res.status(400).json({ error: "Invalid admission request" });
@@ -1071,6 +1072,7 @@ async function admitTwoList(req, res) {
   const rpc = TWO_LIST_LEDGERS[ledger];
   if (core === "voting") return admitTenantVoting(req, res);
   if (core === "notes") return admitNotes(req, res);
+  if (core === "membership") return admitMembership(req, res);
   const { DOMAINS, buildTwoListRelease, signTwoListRelease, admissionFailureCode } = require("./twoListPublication.cjs");
   if (!rpc || !TENANT_ID.test(String(tenant)) || !DOMAINS[core] || typeof scoping_id !== "string" || !scoping_id || !Array.isArray(submissions)) return res.status(400).json({ error: "Invalid admission request" });
   try {
@@ -1147,6 +1149,42 @@ app.post("/notes/address", async (req, res) => {
 // signed for the full "tenant/voting/<poll>" scope. A recovery update needs the
 // tenant's reconciling authority (its manifest's
 // deployment.reconcile_authority.public_key_hex) to co-sign, as Thumbprint's does.
+// -- The member registry (membershipPublication.cjs; core domain/state/membership.go)
+// Thumbprint's relay sends {membership: true, submissions}; a shared ledger's
+// API {ledger, tenant, core: "membership", scoping_id: "registry", submissions}.
+async function admitMembership(req, res) {
+  const M = require("./membershipPublication.cjs");
+  const { ledger, tenant, submissions } = req.body || {};
+  const shared = req.body?.membership !== true;
+  const rpc = shared ? TWO_LIST_LEDGERS[ledger] : null;
+  if (!Array.isArray(submissions) || (shared ? (!rpc || !TENANT_ID.test(String(tenant)) || req.body.scoping_id !== "registry") : !RELAY_BASE_URL)) return res.status(400).json({ error: "Invalid admission request" });
+  try {
+    let snapshot, beacons, reconcileKey, enrollmentScope;
+    if (shared) {
+      const manifest = await tenantManifest(ledger, tenant);
+      [snapshot, beacons] = await Promise.all([ledgerQuery(rpc, `/${tenant}/voting/membership`), ledgerBeacons(rpc)]);
+      reconcileKey = tenantReconcileKey(manifest);
+      enrollmentScope = `${tenant}/membership/registry`;
+    } else {
+      const base = RELAY_BASE_URL.replace(/\/$/, "");
+      const [s, b] = await Promise.all([fetch(base + "/membership", { signal: AbortSignal.timeout(10000) }), fetch(base + "/beacons", { signal: AbortSignal.timeout(10000) })]);
+      if (!s.ok || !b.ok) return res.status(503).json({ error: "Ledger snapshot unavailable" });
+      [snapshot, beacons] = [await s.json(), await b.json()];
+      reconcileKey = reconciliationPublicKey;
+      enrollmentScope = "~membership";
+    }
+    const release = M.buildMembershipRelease({ snapshot, submissions, authorityPublicKey: PUBLIC_KEY_OBJ, authorityPrivateKey: PRIVATE_KEY_OBJ, reconcileKey, beacons, enrollmentScope });
+    return res.json(M.signMembershipRelease(release, PRIVATE_KEY_OBJ));
+  } catch (error) {
+    if (Number.isInteger(error.submissionIndex)) {
+      const code = M.admissionFailureCode(error);
+      console.warn("Membership admission rejected: " + code);
+      return res.status(403).json({ error: "Publication admission rejected", reason: code, submission_index: error.submissionIndex });
+    }
+    return res.status(error.notFound ? 404 : 503).json({ error: "Publication admission unavailable" });
+  }
+}
+
 async function admitTenantVoting(req, res) {
   const { ledger, tenant, scoping_id, submissions } = req.body || {};
   const rpc = TWO_LIST_LEDGERS[ledger];

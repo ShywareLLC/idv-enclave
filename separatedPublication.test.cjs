@@ -168,3 +168,18 @@ test('sealed poll: commitments while open, reveals while paused, abstain when un
  assert.equal(JSON.stringify({ballots:opened.ballots,participants:opened.participants}).includes(voter),false);
  assert.equal(opened.changes[0].type,8);assert.equal(opened.changes[0].voter_pub_key,voter,'the reveal carries its key\'s proof for the chain');
 });
+
+test('a zk poll passes each cast\'s membership proof to the chain, one tag per batch', () => {
+ const zkPoll = { ...poll, zk: true };
+ const records = JSON.stringify({ contract: 'shyvoting-inspection-v1', poll: zkPoll, votes: [], voters: [] });
+ const state = { records, records_root: hash('shyvoting-state-v2:poll:poll\0' + records) };
+ const m = { root: '1'.repeat(64), tag: '2'.repeat(64), proof: Buffer.from('proof').toString('base64') };
+ const cast = input(2, ['yes']);
+ assert.throws(() => build(state, [cast]), /Invalid membership proof/);
+ cast.data.membership = m;
+ const release = build(state, [cast]);
+ assert.deepEqual(release.changes[0].membership, m);
+ const plain = input(2, ['yes']);
+ plain.data.membership = m;
+ assert.throws(() => build(snapshot(), [plain]), /Unsupported admission envelope/);
+});
