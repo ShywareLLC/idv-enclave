@@ -1353,11 +1353,24 @@ app.post("/recovery/tenant/authorize", async (req, res) => {
   if (!rpc || !shapeOk || extra !== undefined || !TENANT_ID.test(tenant || "") || data.scoping_id !== scopingId || !hex32(data.identity_hash) || !hex32(data.old_submission_id)) {
     return res.status(400).json({ error: "Invalid recovery request" });
   }
-  const { tenantDevice } = require("./identusAdmission.cjs");
-  const documentKey = tenantDevice(db, tenant, req.body);
-  if (!documentKey) return res.status(403).json({ error: "This device isn't enrolled with Didit for this tenant, or the request is stale", code: "device_not_enrolled" });
-  const { identityHashOf } = require("./identityHash.cjs");
-  if (identityHashOf(documentKey, scope) !== data.identity_hash) return res.status(403).json({ error: "Recovery identity mismatch", code: "identity_mismatch" });
+  // Sign-in tenants (identity.provider "none" with auth.oidc: store-family
+  // configs) prove the account with its ID token, two-list cores only; Didit
+  // tenants prove the device credential with the new key.
+  let expected;
+  if (req.body.id_token !== undefined && !voting) {
+    let m;
+    try { m = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
+    if (m?.identity?.provider !== "none") return res.status(403).json({ error: "This tenant's identity is not its sign-in", code: "scope_refused" });
+    const acct = await signedInAccount(req, res, tenant, ledger);
+    if (!acct) return;
+    expected = require("./identityHash.cjs").accountIdentityHashOf(acct.issuer, acct.sub, scope);
+  } else {
+    const { tenantDevice } = require("./identusAdmission.cjs");
+    const documentKey = tenantDevice(db, tenant, req.body);
+    if (!documentKey) return res.status(403).json({ error: "This device isn't enrolled with Didit for this tenant, or the request is stale", code: "device_not_enrolled" });
+    expected = require("./identityHash.cjs").identityHashOf(documentKey, scope);
+  }
+  if (expected !== data.identity_hash) return res.status(403).json({ error: "Recovery identity mismatch", code: "identity_mismatch" });
   try {
     const [snapshot, manifest] = await Promise.all([ledgerQuery(rpc, voting ? `/${tenant}/voting/inspection/${scopingId}` : `/${tenant}/${core}/records/${scopingId}`), tenantManifest(ledger, tenant)]);
     const records = JSON.parse(snapshot.records);
