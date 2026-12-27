@@ -22,12 +22,17 @@ function device() {
 }
 
 // A participant enrolled for keybox/store/vault, and the envelopes their device makes.
-function participant(name, enrollScope = 'keybox/store/vault', scope = 'keybox/store/vault') {
+// entry: enroll each envelope for its own submission id (chat, cam); a
+// function picks the id it names instead (to try claiming another's).
+function participant(name, enrollScope = 'keybox/store/vault', scope = 'keybox/store/vault', { entry = false } = {}) {
   const d = device();
   const identity = sha('person:' + name);
-  const enrollment = crypto.sign(null, crypto.createHash('sha256').update(d.pub + enrollScope + identity).digest(), enclave.privateKey).toString('base64');
+  const enrollFor = (suffix) => crypto.sign(null, crypto.createHash('sha256').update(d.pub + enrollScope + identity + suffix).digest(), enclave.privateKey).toString('base64');
+  const plain = enrollFor('');
   const envelope = (op, payload, extra = {}) => {
     const nonce = crypto.randomBytes(32).toString('hex');
+    const ownId = sha(Buffer.concat([Buffer.from(BEACON, 'hex'), Buffer.from(nonce, 'hex')]));
+    const enrollment = entry ? enrollFor(':entry:' + (typeof entry === 'function' ? entry(ownId) : ownId)) : plain;
     const payloadJSON = payload == null ? null : JSON.stringify(payload);
     return { op, data: { scoping_id: 'vault', device_pub_key: d.pub, identity_hash: identity, idv_attestation_sig: enrollment,
       submission_nonce: nonce, beacon_block_hash: BEACON, beacon_block_height: 7,
@@ -119,7 +124,7 @@ test('cam: a stream registration names its own device key, only adds, and is shy
   const snapshot = { records, records_root: recordsRoot('shycam', 'vault', records) };
   const scope = 'pass/cam/vault';
   const build = submissions => buildTwoListRelease({ core: 'cam', tenant: 'pass', snapshot, submissions, authorityPublicKey: enclave.publicKey, beacons });
-  const alice = participant('alice', scope, scope);
+  const alice = participant('alice', scope, scope, { entry: true });
   const keyHash = sha(Buffer.from(alice.d.pub, 'hex'));
   const release = build([alice.envelope('submit', { stream_key: keyHash, kind: 'live' })]);
   assert.equal(release.contract, 'shycam-separated-release-v1');
@@ -139,6 +144,11 @@ test('cam: a stream registration names its own device key, only adds, and is shy
   asCam.records_root = recordsRoot('shycam', 'vault', asCam.records);
   assert.throws(() => buildTwoListRelease({ core: 'cam', tenant: 'pass', snapshot: asCam, authorityPublicKey: enclave.publicKey, beacons,
     submissions: [alice.envelope('withdraw', null, { old_submission_id: release.submissions[0].submission_id })] }), /Unsupported admission envelope/);
+  // A plain enrollment, or one naming another stream's id, is refused.
+  const carol = participant('carol', scope, scope);
+  assert.throws(() => build([carol.envelope('submit', { stream_key: sha(Buffer.from(carol.d.pub, 'hex')), kind: 'live' })]), /enrollment authority/);
+  const thief = participant('mallory', scope, scope, { entry: () => release.submissions[0].submission_id });
+  assert.throws(() => build([thief.envelope('submit', { stream_key: sha(Buffer.from(thief.d.pub, 'hex')), kind: 'live' })]), /enrollment authority/);
   // A store enrollment is worthless for a channel.
   assert.throws(() => build([participant('bob').envelope('submit', { stream_key: keyHash, kind: 'live' })]), /./);
 });

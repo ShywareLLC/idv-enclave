@@ -206,7 +206,7 @@ test("a channel enrolls one stream: each stream_nonce gives its own identity has
   const s2 = await call("/attest", attestBody(enrolled, scope, { stream_nonce: "b2".repeat(32) }));
   assert.equal(s1.status, 200);
   assert.notEqual(s1.body.identity_hash, s2.body.identity_hash, "one creator's streams are unlinkable");
-  const digest = crypto.createHash("sha256").update(devicePub + scope + s1.body.identity_hash).digest();
+  const digest = crypto.createHash("sha256").update(devicePub + scope + s1.body.identity_hash + ":entry:" + "a1".repeat(32)).digest();
   assert.ok(crypto.verify(null, digest, enclave.publicKey, Buffer.from(s1.body.idv_attestation_sig, "hex")));
   assert.equal((await call("/attest", attestBody(enrolled, scope))).status, 400, "a channel needs a stream nonce");
   assert.equal((await call("/attest", attestBody(enrolled, "pass/store/b", { stream_nonce: "a1".repeat(32) }))).status, 400, "only cam takes one");

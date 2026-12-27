@@ -20,9 +20,11 @@ const pq = require('./pqKey.cjs');
 // device key, so the stream's records are signed by the key the gate admitted.
 const DOMAINS = {
   store: { domain: 'shystore', txType: 8 },
-  chat: { domain: 'shychat', txType: 7 },
+  // entry: enrollments may name the submission id (per-message identity);
+  // 'required' when every enrollment does (cam: one per stream).
+  chat: { domain: 'shychat', txType: 7, entry: 'optional' },
   cam: {
-    domain: 'shycam', txType: 2, ops: ['submit'],
+    domain: 'shycam', txType: 2, ops: ['submit'], entry: 'required',
     checkPayload(payload, devicePubKey) {
       const keys = Object.keys(payload).sort().join(',');
       if (keys !== 'kind,stream_key' || !['live', 'upload'].includes(payload.kind)
@@ -98,9 +100,10 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
       }
       const message = deviceMessage(op, data.submission_nonce, scope, payloadJSON);
       if (!pq.verify(pq.publicKeyFromHex(data.device_pub_key), message, data.device_sig)) fail('Invalid device signature');
-      const enrollment = crypto.createHash('sha256').update(data.device_pub_key + scope + data.identity_hash).digest();
-      if (!pq.verify(authorityPublicKey, enrollment, data.idv_attestation_sig)) fail('Invalid enrollment authority signature');
       const id = sha256(Buffer.concat([Buffer.from(data.beacon_block_hash, 'hex'), Buffer.from(data.submission_nonce, 'hex')]));
+      // A per-entry enrollment names this submission's own id (and no other).
+      const enrolled = (suffix) => pq.verify(authorityPublicKey, crypto.createHash('sha256').update(data.device_pub_key + scope + data.identity_hash + suffix).digest(), data.idv_attestation_sig);
+      if (!((spec.entry && enrolled(':entry:' + id)) || (spec.entry !== 'required' && enrolled('')))) fail('Invalid enrollment authority signature');
       const owner = ownerHash(data.device_pub_key, scope);
       if (op === 'submit') {
         const existing = entries.get(id);

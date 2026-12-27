@@ -1501,10 +1501,8 @@ app.post("/mail/key", async (req, res) => {
   }
 });
 
-// Values re-derived from the sign-in for any tenant that names auth.oidc
-// (ownerKeys.cjs): nothing is stored on the device or the consumer's server.
-const ownerKeys = require("./ownerKeys.cjs");
-ownerKeys.configureOwnerKeys(ROOT_SEED);
+// The signed-in account behind an ID token from the tenant's own sign-in
+// (auth.oidc), for /entry/owner on sign-in tenants.
 async function signedInAccount(req, res, tenant, ledger) {
   if (!TWO_LIST_LEDGERS[ledger] || !TENANT_ID.test(tenant || "")) { res.status(400).json({ error: "Invalid request" }); return null; }
   let manifest;
@@ -1520,30 +1518,63 @@ async function signedInAccount(req, res, tenant, ledger) {
   }
 }
 
-// POST /owner/tag {ledger, tenant, purpose, id_token}: the signed-in account's
-// owner tag for one purpose. A consumer's server forwards its user's ID token
-// to check or mark ownership one request at a time; it can't compute a tag
-// for any account that isn't presenting a token.
-app.post("/owner/tag", async (req, res) => {
+// POST /entry/owner {ledger, scope, submission_id, ...proof}: whether the
+// person presenting proves they own one per-entry entry (a cam stream, a
+// chat message), recomputed now, nothing stored: the entry's identity hash is
+// over its own public submission id (enrollments name it, the gate checks
+// it), so a fresh proof finds it again on any device. The proof is the
+// tenant's: an ID token from its sign-in (identity.provider "none" with
+// auth.oidc) or a Didit device proof (provider "didit"; a phone that lost
+// its keys re-verifies first). Answers a statement signed by this enclave,
+// valid 5 minutes, that a consumer's server checks with the enclave's public
+// key (shyconfig identity.issuer_pubkey_hex); 404 when it isn't theirs.
+const ENTRY_OWNER_TTL_S = 300;
+function entryOwnerDigest(statement) {
+  return crypto.createHash("sha256").update("shyware-entry-owner-v1\0" + statement).digest();
+}
+app.post("/entry/owner", async (req, res) => {
   res.set("Cache-Control", "no-store");
-  const { ledger, tenant, purpose } = req.body || {};
-  if (!ownerKeys.LABEL.test(purpose || "")) return res.status(400).json({ error: "Invalid purpose" });
-  const acct = await signedInAccount(req, res, tenant, ledger);
-  if (!acct) return;
-  return res.json({ tag: ownerKeys.ownerTag(acct.issuer, acct.sub, tenant, purpose) });
-});
-
-// POST /cam/stream-key {ledger, tenant, channel_id, stream_nonce, id_token}: a
-// shycam creator stream's key seed, re-derived for the account that registered
-// it, on any device. Sealed requests only (a private key), as /mail/key.
-app.post("/cam/stream-key", async (req, res) => {
-  res.set("Cache-Control", "no-store");
-  if (req.socket.localPort !== OHTTP_INNER_PORT) return res.status(403).json({ error: "Stream keys are served only over Oblivious HTTP", code: "sealed_only" });
-  const { ledger, tenant, channel_id: channelId, stream_nonce: streamNonce } = req.body || {};
-  if (!ownerKeys.LABEL.test(channelId || "") || !ownerKeys.HEX32.test(streamNonce || "")) return res.status(400).json({ error: "Invalid stream key request" });
-  const acct = await signedInAccount(req, res, tenant, ledger);
-  if (!acct) return;
-  return res.json({ seed: ownerKeys.streamSeed(acct.issuer, acct.sub, tenant, channelId, streamNonce) });
+  const { ledger, scope, submission_id: one, submission_ids: many } = req.body || {};
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  const [tenant, core, scopingId, extra] = typeof scope === "string" ? scope.split("/") : [];
+  // One entry, or (a new device finding its own) up to 256 at once: the owned ones come back.
+  const ids = many === undefined ? [one] : many;
+  if (!rpc || !TENANT_ID.test(tenant || "") || !["cam", "chat"].includes(core) || !scopingId || extra !== undefined ||
+    !Array.isArray(ids) || !ids.length || ids.length > 256 || ids.some((id) => !/^[0-9a-f]{64}$/.test(String(id)))) {
+    return res.status(400).json({ error: "Invalid ownership request" });
+  }
+  let manifest;
+  try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
+  if (manifest === null) return res.status(404).json({ error: "Unknown tenant" });
+  const provider = manifest?.identity?.provider;
+  const hashes = require("./identityHash.cjs");
+  let identityHashFor;
+  if (provider === "none") {
+    const acct = await signedInAccount(req, res, tenant, ledger);
+    if (!acct) return;
+    identityHashFor = (id) => hashes.accountIdentityHashOf(acct.issuer, acct.sub, scope, id);
+  } else if (provider === "didit") {
+    const { tenantDevice } = require("./identusAdmission.cjs");
+    const documentKey = tenantDevice(db, tenant, { ...req.body, scope });
+    if (!documentKey) return res.status(403).json({ error: "This device isn't enrolled with Didit for this tenant, or the request is stale", code: "device_not_enrolled" });
+    identityHashFor = (id) => hashes.identityHashOf(documentKey, `${scope}\n${id}`);
+  } else {
+    return res.status(403).json({ error: "This tenant's identity provider has no per-entry ownership", code: "scope_refused" });
+  }
+  let records;
+  try { records = JSON.parse((await ledgerQuery(rpc, `/${tenant}/${core}/records/${scopingId}`)).records); } catch (e) {
+    return res.status(e.notFound ? 404 : 503).json({ error: "Records unavailable" });
+  }
+  const live = new Set((records.submissions || []).map((e) => e.submission_id));
+  const participants = new Set((records.participants || []).map((p) => p.identity_hash));
+  const expiresAt = Math.floor(Date.now() / 1000) + ENTRY_OWNER_TTL_S;
+  const owned = ids.filter((id) => live.has(id) && participants.has(identityHashFor(id))).map((id) => {
+    const statement = JSON.stringify({ contract: "shyware-entry-owner-v1", ledger, scope, submission_id: id, expires_at: expiresAt });
+    return { submission_id: id, statement, signature: crypto.sign(null, entryOwnerDigest(statement), PRIVATE_KEY_OBJ).toString("base64") };
+  });
+  if (many !== undefined) return res.json({ owned });
+  if (!owned.length) return res.status(404).json({ error: "Not your entry", code: "not_owner" });
+  return res.json({ statement: owned[0].statement, signature: owned[0].signature });
 });
 
 // POST /attest is installed by voteShareGrants.cjs (installVoteShareRoutes):

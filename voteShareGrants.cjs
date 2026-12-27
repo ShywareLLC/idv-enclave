@@ -310,9 +310,10 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
     res.set("Cache-Control", "no-store");
     const timestamp = new Date(now()).toISOString();
     const { user_id, device_id, voter_pub_key, poll_id, timestamp: requestedAt, mac, identity_key, stream_nonce } = req.body || {};
-    // A cam scope (a channel) enrolls one stream: stream_nonce (32-byte hex,
-    // fresh per stream, with a fresh stream key) goes into the identity hash,
-    // so one creator's streams are not linkable to each other on the ledger.
+    // A cam scope (a channel) enrolls one stream: stream_nonce (the stream's
+    // submission id, sha256(beacon || submission nonce)) goes into the identity
+    // hash, so one creator's streams are not linkable to each other on the
+    // ledger, and a fresh scan recomputes it from the public id.
     const cam = typeof poll_id === "string" && poll_id.split("/")[1] === "cam";
     if (cam ? !/^[0-9a-f]{64}$/.test(stream_nonce || "") : stream_nonce !== undefined) {
       return res.status(400).json({ error: cam ? "A channel enrolls one stream: stream_nonce (32-byte hex) is required" : "stream_nonce is only for cam" });
@@ -345,7 +346,9 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
     }
     const identityHash = identityHashOf(documentKey, cam ? `${poll_id}\n${stream_nonce}` : poll_id);
     db.prepare("INSERT OR IGNORE INTO authorized_vote_devices(poll_id,identity_hash,voter_pub_key) VALUES (?,?,?)").run(poll_id, identityHash, voter_pub_key);
-    const digest = crypto.createHash("sha256").update(Buffer.from(`${voter_pub_key}${poll_id}${identityHash}`, "utf8")).digest();
+    // A stream's enrollment names its entry (stream_nonce is the stream's own
+    // submission id), so the gate can check it and a fresh scan recomputes it.
+    const digest = crypto.createHash("sha256").update(Buffer.from(`${voter_pub_key}${poll_id}${identityHash}${cam ? `:entry:${stream_nonce}` : ""}`, "utf8")).digest();
     const signature = crypto.sign(null, digest, privateKey);
     // The audit record says a ballot key was signed for this poll, not whose
     // or which: identity_hash next to voter_pub_key would let anyone reading

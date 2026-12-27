@@ -16,6 +16,7 @@ const BROWSER_ROUTES = new Set([
   "/identus/presentation-request",
   "/identus/attest",
   "/notes/address",
+  "/entry/owner",
 ]);
 
 const HEADERS = {

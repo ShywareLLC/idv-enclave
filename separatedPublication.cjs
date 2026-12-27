@@ -62,8 +62,12 @@ function admissionFailureCode(error) {
 // the full "tenant/voting/<poll>" scope, so an enrollment for one tenant's poll
 // is worthless in another's that reuses the id. A weighted poll's enrollment
 // also binds the ballot's weight.
-function enrollmentMessage(voterPubKey, scope, identityHash, weight) {
-  return crypto.createHash('sha256').update(voterPubKey + scope + identityHash + (weight === undefined ? '' : ':weight:' + weight)).digest();
+// entry: a per-entry enrollment (a chat message, a cam stream) names the
+// entry's own public submission id, so its identity hash, made over that id,
+// is recomputable from a fresh sign-in or scan and can't be claimed for
+// another entry: the gate checks the id is the submission's own.
+function enrollmentMessage(voterPubKey, scope, identityHash, weight, entry) {
+  return crypto.createHash('sha256').update(voterPubKey + scope + identityHash + (weight === undefined ? '' : ':weight:' + weight) + (entry === undefined ? '' : ':entry:' + entry)).digest();
 }
 
 // options.enrollmentScope: the scope enrollments were signed for (default the

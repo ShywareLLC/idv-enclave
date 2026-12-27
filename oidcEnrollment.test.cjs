@@ -102,7 +102,8 @@ test('a conversation enrolls one message: each has its own unlinkable identity h
   const m2 = enrollAccount({ scope, device_pub_key: device, message_nonce: n2 }, acct, authority.privateKey);
   assert.notEqual(m1.identity_hash, m2.identity_hash);
   assert.equal(enrollAccount({ scope, device_pub_key: device, message_nonce: n1 }, acct, authority.privateKey).identity_hash, m1.identity_hash);
-  assert.ok(crypto.verify(null, enrollmentMessage(device, scope, m1.identity_hash), authority.publicKey, Buffer.from(m1.idv_attestation_sig, 'base64')));
+  assert.ok(crypto.verify(null, enrollmentMessage(device, scope, m1.identity_hash, undefined, n1), authority.publicKey, Buffer.from(m1.idv_attestation_sig, 'base64')), 'the enrollment names its entry');
+  assert.ok(!crypto.verify(null, enrollmentMessage(device, scope, m1.identity_hash), authority.publicKey, Buffer.from(m1.idv_attestation_sig, 'base64')), 'and is no plain enrollment');
   assert.throws(() => enrollAccount({ scope, device_pub_key: device }, acct, authority.privateKey), /message_nonce/);
   assert.throws(() => enrollAccount({ scope, device_pub_key: device, message_nonce: 'zz' }, acct, authority.privateKey), /message_nonce/);
   assert.throws(() => enrollAccount({ scope: 'shychat/store/b', device_pub_key: device, message_nonce: n1 }, acct, authority.privateKey), /only for chat/);

@@ -65,11 +65,13 @@ function accountHolderRef(issuer, sub, tenant) {
 
 // {identity_hash, idv_attestation_sig (base64)} over the gate's enrollment
 // message, plus ":weight:<w>" when `weight` is given (a weighted poll).
-// A chat scope (a conversation) enrolls one message: message_nonce (32-byte
-// hex, fresh per message, with a fresh device key) goes into the hash, so a
-// member's messages are not linkable to each other on the ledger. A cam scope
-// (a channel) enrolls one stream the same way, so a creator's streams are not
-// linkable to each other either.
+// A chat scope (a conversation) enrolls one message: message_nonce is the
+// message's own submission id (sha256(beacon || submission nonce), public once
+// published) and goes into the hash, so a member's messages are not linkable
+// to each other on the ledger, yet the same sign-in recomputes the hash for
+// any of its entries (recovery needs no stored nonce). The enrollment names
+// the id, and the gate checks it is the submission's. A cam scope (a channel)
+// enrolls one stream the same way.
 function enrollAccount({ scope, device_pub_key, message_nonce }, { issuer, sub }, privateKey, { weight } = {}) {
   if (typeof scope !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,62}\/((store|chat|voting|cam)\/[A-Za-z0-9._:-]{1,128}|recovery\/holder|notes\/receive)$/.test(scope)) throw new Error('Invalid scope');
   if (typeof device_pub_key !== 'string' || !require('./pqKey.cjs').PUB_HEX.test(device_pub_key)) throw new Error('Invalid device key');
@@ -77,7 +79,7 @@ function enrollAccount({ scope, device_pub_key, message_nonce }, { issuer, sub }
   const chat = ['chat', 'cam'].includes(scope.split('/')[1]);
   if (chat ? !/^[0-9a-f]{64}$/.test(message_nonce || '') : message_nonce !== undefined) throw new Error(chat ? 'A conversation enrolls one message, a channel one stream: message_nonce (32-byte hex) is required' : 'message_nonce is only for chat and cam');
   const identityHash = accountIdentityHash(issuer, sub, scope, chat ? message_nonce : undefined);
-  const message = require('./separatedPublication.cjs').enrollmentMessage(device_pub_key, scope, identityHash, weight);
+  const message = require('./separatedPublication.cjs').enrollmentMessage(device_pub_key, scope, identityHash, weight, chat ? message_nonce : undefined);
   return { identity_hash: identityHash, idv_attestation_sig: crypto.sign(null, message, privateKey).toString('base64'), ...(weight === undefined ? {} : { weight }) };
 }
 
