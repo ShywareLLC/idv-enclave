@@ -19,10 +19,36 @@ function verifyRecoveryApproval(data, approval, identityKey, reconcileKey, now =
     !pq.verify(reconcileKey,digest('shyvoting-reconcile-v1',approval.payload),approval.reconciliation_signature)) throw Error('Invalid recovery co-authorization');
   return message;
 }
+// Every two-list core's recovery (store, chat, cam): the same two signatures
+// over its own contract, so a voting approval never passes as a two-list one
+// or the reverse. It binds the core, the scope, the identity, the entry it
+// replaces or withdraws, the new device key, the op, the new nonce and the new
+// payload (sha256 of payload_json; "" for a withdrawal).
+const TWO_LIST_FIELDS = ['core','scoping_id','identity_hash','old_submission_id','device_pub_key','op','submission_nonce','payload_hash'];
+const payloadHashOf = (data, op) => op === 'withdraw' ? '' : crypto.createHash('sha256').update(String(data.payload_json ?? '')).digest('hex');
+function twoListBinding(core, op, data) {
+  return {core,scoping_id:data.scoping_id,identity_hash:data.identity_hash,old_submission_id:data.old_submission_id,device_pub_key:data.device_pub_key,
+    op,submission_nonce:data.submission_nonce,payload_hash:payloadHashOf(data, op)};
+}
+function createTwoListRecoveryApproval(core, op, data, privateKey, now = Math.floor(Date.now()/1000)) {
+  const payload = Buffer.from(JSON.stringify({contract:'shyware-two-list-reconcile-v1',...twoListBinding(core, op, data),expires_at:now+180})).toString('base64');
+  return {payload,identity_signature:crypto.sign(null,digest('shyware-two-list-reconcile-identity-v1',payload),privateKey).toString('base64')};
+}
+function verifyTwoListRecoveryApproval(core, op, data, approval, identityKey, reconcileKey, now = Math.floor(Date.now()/1000)) {
+  if (!approval || !reconcileKey || typeof approval.payload !== 'string' || approval.payload.length > 16384) throw Error('Missing recovery co-authorization');
+  let message;
+  try { message=JSON.parse(Buffer.from(approval.payload,'base64').toString('utf8')); } catch { throw Error('Recovery scope mismatch'); }
+  const want = twoListBinding(core, op, data);
+  if(message?.contract !== 'shyware-two-list-reconcile-v1' || !Number.isSafeInteger(message.expires_at) || message.expires_at < now || message.expires_at > now+180 ||
+    TWO_LIST_FIELDS.some(field=>message[field] !== want[field])) throw Error('Recovery scope mismatch');
+  if(!pq.verify(identityKey,digest('shyware-two-list-reconcile-identity-v1',approval.payload),approval.identity_signature) ||
+    !pq.verify(reconcileKey,digest('shyware-two-list-reconcile-v1',approval.payload),approval.reconciliation_signature)) throw Error('Invalid recovery co-authorization');
+  return message;
+}
 function approvedBiometricDecision(decision) {
   const live=decision.liveness || decision.liveness_checks;
   const face=decision.face_match || decision.face_matches;
   const approved=entry=>Array.isArray(entry)?entry.length>0 && entry.every(x=>x.status==='Approved'):entry && entry.status==='Approved';
   return decision.status==='Approved' && approved(live) && approved(face);
 }
-module.exports={createRecoveryApproval,verifyRecoveryApproval,approvedBiometricDecision};
+module.exports={createRecoveryApproval,verifyRecoveryApproval,createTwoListRecoveryApproval,verifyTwoListRecoveryApproval,approvedBiometricDecision};

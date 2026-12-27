@@ -1074,8 +1074,10 @@ async function admitTwoList(req, res) {
   const { DOMAINS, buildTwoListRelease, signTwoListRelease, admissionFailureCode } = require("./twoListPublication.cjs");
   if (!rpc || !TENANT_ID.test(String(tenant)) || !DOMAINS[core] || typeof scoping_id !== "string" || !scoping_id || !Array.isArray(submissions)) return res.status(400).json({ error: "Invalid admission request" });
   try {
-    const [snapshot, beacons] = await Promise.all([ledgerQuery(rpc, `/${tenant}/${core}/records/${scoping_id}`), ledgerBeacons(rpc)]);
-    const release = buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPublicKey: PUBLIC_KEY_OBJ, beacons });
+    const recovering = submissions.some((e) => e?.data?.recovery_authorization !== undefined);
+    const [snapshot, beacons, manifest] = await Promise.all([ledgerQuery(rpc, `/${tenant}/${core}/records/${scoping_id}`), ledgerBeacons(rpc),
+      recovering ? tenantManifest(ledger, tenant) : null]);
+    const release = buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPublicKey: PUBLIC_KEY_OBJ, beacons, reconcileKey: recovering ? tenantReconcileKey(manifest) : null });
     if (release.scoping_id !== scoping_id) return res.status(403).json({ error: "Scope mismatch" });
     return res.json(signTwoListRelease(core, release, PRIVATE_KEY_OBJ));
   } catch (error) {
@@ -1323,23 +1325,32 @@ app.post("/identus/attest", async (req, res) => {
   return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, signed_scope: s.signedScope, ...(weight === undefined ? {} : { weight }) });
 });
 
-// POST /recovery/tenant/authorize -- a tenant poll's recovery update, after an
-// erase lost the key that owns a ballot. The identity approval, as for Thumbprint
-// (voteRecovery.cjs): the device proves its Didit enrollment for this tenant
-// with its new key, and the enclave checks that the person's identity_hash for
-// this poll is a participant and that old_submission_id is a live ballot. It
-// can't tell whose ballot that is: the tenant's reconciling authority (its
-// manifest's deployment.reconcile_authority.public_key_hex, kept apart from
-// the tenant authority that opens polls) holds that linkage and adds the reconciliation co-signature only
-// if old_submission_id is this identity_hash's. Valid 180 s, bound to the old
-// id, the new nonce and the new choices.
+// POST /recovery/tenant/authorize -- a tenant's recovery write, after an erase
+// lost the key that owns an entry. One route for every core: voting (a poll's
+// ballot update, Thumbprint's contract) and the two-list cores (store, chat: a
+// replace or withdraw, the two-list contract). The identity approval, as for
+// Thumbprint (voteRecovery.cjs): the device proves its Didit enrollment for
+// this tenant with its new key, and the enclave checks that the person's
+// identity_hash for this scope is a participant and that old_submission_id is
+// a live entry. It can't tell whose entry that is: the tenant's reconciling
+// authority (its manifest's deployment.reconcile_authority.public_key_hex,
+// kept apart from the tenant authority) holds that linkage and adds the
+// reconciliation co-signature only if old_submission_id is this
+// identity_hash's. Valid 180 s, bound to the old id, the new key, nonce and
+// payload (voting: choices).
+const RECOVERABLE_TWO_LIST = ["store", "chat"];
 app.post("/recovery/tenant/authorize", async (req, res) => {
   res.set("Cache-Control", "no-store");
-  const { ledger, scope, data } = req.body || {};
+  const { ledger, scope, data, op } = req.body || {};
   const rpc = TWO_LIST_LEDGERS[ledger];
-  const [tenant, core, pollId, extra] = typeof scope === "string" ? scope.split("/") : [];
-  if (!rpc || core !== "voting" || extra !== undefined || !TENANT_ID.test(tenant || "") || !data || data.scoping_id !== pollId || data.voter_pub_key !== req.body.voter_pub_key ||
-    !/^[0-9a-f]{64}$/.test(String(data.identity_hash)) || !/^[0-9a-f]{64}$/.test(String(data.old_submission_id)) || !/^[0-9a-f]{64}$/.test(String(data.new_submission_nonce)) || !Array.isArray(data.new_choices)) {
+  const [tenant, core, scopingId, extra] = typeof scope === "string" ? scope.split("/") : [];
+  const hex32 = (v) => /^[0-9a-f]{64}$/.test(String(v));
+  const voting = core === "voting";
+  const shapeOk = voting
+    ? data && data.voter_pub_key === req.body.voter_pub_key && hex32(data.new_submission_nonce) && Array.isArray(data.new_choices)
+    : RECOVERABLE_TWO_LIST.includes(core) && ["replace", "withdraw"].includes(op) && data && data.device_pub_key === req.body.voter_pub_key && hex32(data.submission_nonce) &&
+      (op === "withdraw" || typeof data.payload_json === "string");
+  if (!rpc || !shapeOk || extra !== undefined || !TENANT_ID.test(tenant || "") || data.scoping_id !== scopingId || !hex32(data.identity_hash) || !hex32(data.old_submission_id)) {
     return res.status(400).json({ error: "Invalid recovery request" });
   }
   const { tenantDevice } = require("./identusAdmission.cjs");
@@ -1348,13 +1359,16 @@ app.post("/recovery/tenant/authorize", async (req, res) => {
   const { identityHashOf } = require("./identityHash.cjs");
   if (identityHashOf(documentKey, scope) !== data.identity_hash) return res.status(403).json({ error: "Recovery identity mismatch", code: "identity_mismatch" });
   try {
-    const [snapshot, manifest] = await Promise.all([ledgerQuery(rpc, `/${tenant}/voting/inspection/${pollId}`), tenantManifest(ledger, tenant)]);
+    const [snapshot, manifest] = await Promise.all([ledgerQuery(rpc, voting ? `/${tenant}/voting/inspection/${scopingId}` : `/${tenant}/${core}/records/${scopingId}`), tenantManifest(ledger, tenant)]);
     const records = JSON.parse(snapshot.records);
     if (!tenantReconcileKey(manifest)) return res.status(409).json({ error: "This tenant has no reconciling authority, so it has no recovery", code: "no_reconciling_authority" });
-    if (!records.voters.some((v) => v.identity_hash === data.identity_hash)) return res.status(404).json({ error: "No active ballot exists for this participant", code: "no_ballot" });
-    if (!records.votes.some((v) => v.ballot_id === data.old_submission_id)) return res.status(409).json({ error: "Recovery target changed; retry", code: "target_changed" });
-    const { createRecoveryApproval } = require("./recoveryAuthorizations.cjs");
-    return res.json(createRecoveryApproval(data, data.old_submission_id, "", PRIVATE_KEY_OBJ));
+    const participants = voting ? records.voters : records.participants;
+    const live = voting ? records.votes.map((v) => v.ballot_id) : records.submissions.map((e) => e.submission_id);
+    if (!participants.some((v) => v.identity_hash === data.identity_hash)) return res.status(404).json({ error: "No active entry exists for this participant", code: "no_ballot" });
+    if (!live.includes(data.old_submission_id)) return res.status(409).json({ error: "Recovery target changed; retry", code: "target_changed" });
+    const approvals = require("./recoveryAuthorizations.cjs");
+    return res.json(voting ? approvals.createRecoveryApproval(data, data.old_submission_id, "", PRIVATE_KEY_OBJ)
+      : approvals.createTwoListRecoveryApproval(core, op, data, PRIVATE_KEY_OBJ));
   } catch (e) {
     return res.status(e.notFound ? 404 : 503).json({ error: "Recovery lookup unavailable" });
   }

@@ -60,13 +60,16 @@ function admissionFailureCode(error) {
     'Does not own an active submission': 'owner_mismatch',
     'Replacement already exists': 'replacement_exists',
     'Unsupported admission envelope': 'invalid_envelope',
+    'Missing recovery co-authorization': 'recovery_unauthorized',
+    'Recovery scope mismatch': 'recovery_unauthorized',
+    'Invalid recovery co-authorization': 'recovery_unauthorized',
   };
   return Object.hasOwn(codes, error?.message) ? codes[error.message] : 'admission_rejected';
 }
 
 // snapshot: {records, records_root} from the core's /records/<scope> query.
 // submissions: [{op: 'submit'|'replace'|'withdraw', data: {...}}].
-function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPublicKey, beacons }) {
+function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPublicKey, beacons, reconcileKey = null, now = Math.floor(Date.now() / 1000) }) {
   const spec = DOMAINS[core] || fail('Unsupported core');
   const records = JSON.parse(snapshot.records);
   const period = records.period;
@@ -111,7 +114,12 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
       const old = entries.get(data.old_submission_id);
       if (op === 'withdraw' && !old && !participants.has(data.identity_hash)) continue; // already withdrawn
       if (op === 'replace' && !old && entries.get(id)?.owner_hash === owner && participants.has(data.identity_hash)) continue; // already replaced
-      if (!old || old.owner_hash !== owner || !participants.has(data.identity_hash)) fail('Does not own an active submission');
+      // Recovery (a lost key): the enclave's identity approval and the tenant's
+      // reconciling authority's co-signature, bound to this op, stand in for
+      // the old key. The RA signs only for an entry in this identity's linkage.
+      const recovered = data.recovery_authorization !== undefined;
+      if (recovered) require('./recoveryAuthorizations.cjs').verifyTwoListRecoveryApproval(core, op, data, data.recovery_authorization, authorityPublicKey, reconcileKey, now);
+      if (!old || (!recovered && old.owner_hash !== owner) || !participants.has(data.identity_hash)) fail('Does not own an active submission');
       entries.delete(data.old_submission_id);
       if (op === 'withdraw') { participants.delete(data.identity_hash); continue; }
       if (entries.has(id)) fail('Replacement already exists');

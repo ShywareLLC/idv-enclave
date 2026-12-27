@@ -142,3 +142,44 @@ test('cam: a stream registration names its own device key, only adds, and is shy
   // A store enrollment is worthless for a channel.
   assert.throws(() => build([participant('bob').envelope('submit', { stream_key: keyHash, kind: 'live' })]), /./);
 });
+
+test('recovery: a new key replaces or withdraws a lost key\'s entry only with the enclave\'s approval and the RA\'s co-signature', () => {
+  const approvals = require('./recoveryAuthorizations.cjs');
+  const ra = crypto.generateKeyPairSync('ml-dsa-65');
+  const domain = (d, p) => crypto.createHash('sha256').update(d + '\0' + p).digest();
+  const lost = participant('alice');
+  const bob = participant('bob');
+  const a1 = lost.envelope('submit', { commitment: 'a1' });
+  const first = build(snapshotOf(), [a1, bob.envelope('submit', { commitment: 'b1' })]);
+  const after = snapshotOf(first.submissions, first.participants);
+  const fresh = participant('alice'); // the same person, re-verified on a new phone: a new key, the same identity hash
+  const authorize = (env, { core = 'store', op = env.op, raKey = ra.privateKey } = {}) => {
+    const a = approvals.createTwoListRecoveryApproval(core, op, env.data, enclave.privateKey);
+    return { ...env, data: { ...env.data, recovery_authorization: { ...a, reconciliation_signature: crypto.sign(null, domain('shyware-two-list-reconcile-v1', a.payload), raKey).toString('base64') } } };
+  };
+  const withRA = (snapshot, subs) => buildTwoListRelease({ core: 'store', tenant: 'keybox', snapshot, submissions: subs, authorityPublicKey: enclave.publicKey, beacons, reconcileKey: ra.publicKey });
+
+  const a2 = fresh.envelope('replace', { commitment: 'a2' }, { old_submission_id: lost.idOf(a1) });
+  assert.throws(() => withRA(after, [a2]), /own/, 'a new key alone owns nothing');
+  const replaced = withRA(after, [authorize(a2)]);
+  assert.ok(replaced.submissions.some(s => s.submission_id === fresh.idOf(a2) && s.owner_hash === fresh.owner), 'the new key owns the replacement');
+  assert.ok(!replaced.submissions.some(s => s.submission_id === lost.idOf(a1)));
+  assert.equal(replaced.participants.length, 2, 'count-match holds');
+
+  assert.throws(() => withRA(after, [authorize(a2, { raKey: crypto.generateKeyPairSync('ml-dsa-65').privateKey })]), /Invalid recovery/, 'only the tenant\'s RA co-signs');
+  assert.throws(() => build(after, [authorize(a2)]), /Missing recovery/, 'no RA key, no recovery');
+  assert.throws(() => withRA(after, [authorize(a2, { op: 'withdraw' })]), /Recovery scope mismatch/, 'bound to the op');
+  assert.throws(() => withRA(after, [authorize(a2, { core: 'chat' })]), /Recovery scope mismatch/, 'bound to the core');
+  const tampered = authorize(a2);
+  tampered.data.payload_json = JSON.stringify({ commitment: 'other' });
+  assert.throws(() => withRA(after, [tampered]), /Recovery scope mismatch|Invalid device signature/, 'bound to the payload');
+  const voteApproval = approvals.createRecoveryApproval({ ...a2.data, voter_pub_key: a2.data.device_pub_key, new_submission_nonce: a2.data.submission_nonce }, lost.idOf(a1), '', enclave.privateKey);
+  assert.throws(() => withRA(after, [{ ...a2, data: { ...a2.data, recovery_authorization: { ...voteApproval, reconciliation_signature: crypto.sign(null, domain('shyvoting-reconcile-v1', voteApproval.payload), ra.privateKey).toString('base64') } } }]),
+    /Recovery scope mismatch/, 'a voting approval is not a two-list one');
+
+  const w = authorize(fresh.envelope('withdraw', null, { old_submission_id: lost.idOf(a1) }));
+  const withdrawn = withRA(after, [w]);
+  assert.deepEqual(withdrawn.participants, [{ identity_hash: bob.identity }]);
+  assert.equal(withdrawn.submissions.length, 1);
+  assert.equal(admissionFailureCode(new Error('Invalid recovery co-authorization')), 'recovery_unauthorized');
+});
