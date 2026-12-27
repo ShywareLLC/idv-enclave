@@ -1554,8 +1554,10 @@ app.post("/entry/owner", async (req, res) => {
     if (!acct) return;
     identityHashFor = (id) => hashes.accountIdentityHashOf(acct.issuer, acct.sub, scope, id);
   } else if (provider === "didit") {
-    const { tenantDevice } = require("./identusAdmission.cjs");
-    const documentKey = tenantDevice(db, tenant, { ...req.body, scope });
+    // /attest's rule (any Didit-enrolled device): ownership answers only the
+    // identity hash /attest would compute for this device and entry.
+    const { provenDocument } = require("./identusAdmission.cjs");
+    const documentKey = provenDocument(db, { ...req.body, scope });
     if (!documentKey) return res.status(403).json({ error: "This device isn't enrolled with Didit for this tenant, or the request is stale", code: "device_not_enrolled" });
     identityHashFor = (id) => hashes.identityHashOf(documentKey, `${scope}\n${id}`);
   } else {

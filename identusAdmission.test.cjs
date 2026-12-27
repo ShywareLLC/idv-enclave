@@ -72,3 +72,11 @@ test("the ML-DSA-65 ballot key is part of the device proof", () => {
   assert.equal(tenantDevice(db, "bigglom", { ...body("bigglom:u1"), voter_pub_key: swapped }, NOW), null, "swapped after the MAC");
   assert.equal(tenantDevice(db, "bigglom", { ...body("bigglom:u1"), voter_pub_key: "ab".repeat(32) }, NOW), null, "an Ed25519-sized key");
 });
+
+test("provenDocument: /attest's rule, any Didit-enrolled device, the same proof checks", () => {
+  const { provenDocument } = require("./identusAdmission.cjs");
+  assert.equal(provenDocument(dbWith("seda-haqq:u1"), body("seda-haqq:u1"), NOW), "P:USA:X123");
+  assert.equal(provenDocument(dbWith("u1"), body("u1"), NOW), "P:USA:X123");
+  assert.equal(provenDocument(dbWith("bigglom:u1"), { ...body("bigglom:u1"), mac: "0".repeat(64) }, NOW), null);
+  assert.equal(provenDocument(dbWith("bigglom:u1"), body("bigglom:u1"), NOW + g.MAX_SKEW_MS + 1000), null);
+});

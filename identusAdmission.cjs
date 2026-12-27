@@ -7,6 +7,8 @@
 //     carries the tenant's prefix, so the tenant's own Didit application
 //     approved it) and proves its device credential for this exact request,
 //     as /attest does. Returns the person's document key, or null.
+//   provenDocument: the same proof without the prefix: /attest's rule, for
+//     /entry/owner (it answers only what /attest would compute for the device).
 //   credentialIsTheirs: the credential's holder_ref is this person's
 //     identity_hash for "<tenant>/recovery/holder", the scope the tenant's
 //     issuer keyed the credential to (SDK credentialRecovery).
@@ -24,8 +26,17 @@ const g = require("./voteShareGrants.cjs");
 const { identityHashOf } = require("./identityHash.cjs");
 
 function tenantDevice(db, tenant, body, nowMs = Date.now()) {
-  const { user_id, device_id, voter_pub_key, scope, timestamp, mac, identity_key } = body || {};
+  const user_id = body?.user_id;
   if (typeof user_id !== "string" || !g.UID.test(user_id) || !user_id.startsWith(`${tenant}:`)) return null;
+  return provenDocument(db, body, nowMs);
+}
+
+// provenDocument: the device proves its Didit credential for this exact request
+// (as /attest: any Didit-enrolled device, whichever tenant's application approved
+// it); returns the person's document key, or null.
+function provenDocument(db, body, nowMs = Date.now()) {
+  const { user_id, device_id, voter_pub_key, scope, timestamp, mac, identity_key } = body || {};
+  if (typeof user_id !== "string" || !g.UID.test(user_id)) return null;
   if (typeof device_id !== "string" || !g.DEVICE_ID.test(device_id) || typeof mac !== "string" || !g.MAC_HEX.test(mac)) return null;
   if (typeof identity_key !== "string" || !g.KEY_HEX.test(identity_key) || typeof voter_pub_key !== "string" || !g.PUB_HEX.test(voter_pub_key)) return null;
   if (typeof scope !== "string" || typeof timestamp !== "string") return null;
@@ -67,4 +78,4 @@ function createChallengeStore(db, now = () => Date.now()) {
   };
 }
 
-module.exports = { tenantDevice, credentialIsTheirs, createChallengeStore, CHALLENGE_TTL_MS };
+module.exports = { tenantDevice, provenDocument, credentialIsTheirs, createChallengeStore, CHALLENGE_TTL_MS };
