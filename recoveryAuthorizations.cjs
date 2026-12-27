@@ -4,11 +4,21 @@ const pq = require('./pqKey.cjs');
 // The enclave's identity approval (identity_signature) and the RA's
 // co-signature (reconciliation_signature) are each one ML-DSA-65 signature
 // over the payload's digest, by the enclave's key and the RA's key.
+// The chain-facing voting approval: the same change without the identity hash
+// or the account (core domain/state/separated_release.go checks it).
+const VOTE_CHAIN_CONTRACT = 'shyvoting-chain-reconcile-v1';
+function voteChainBinding(data, oldID) {
+  return {contract:VOTE_CHAIN_CONTRACT,scoping_id:data.scoping_id,old_submission_id:oldID,voter_pub_key:data.voter_pub_key,
+    new_submission_nonce:data.new_submission_nonce,new_choices:data.new_choices || [],commitment:data.commitment || ''};
+}
 function createRecoveryApproval(data, oldID, userID, privateKey, now = Math.floor(Date.now()/1000)) {
   const payload = Buffer.from(JSON.stringify({contract:'shyvoting-reconcile-v1',scoping_id:data.scoping_id,identity_hash:data.identity_hash,
     old_submission_id:oldID,voter_pub_key:data.voter_pub_key,new_submission_nonce:data.new_submission_nonce,new_choices:data.new_choices || [],user_id:userID,expires_at:now+180})).toString('base64');
-  return {payload,identity_signature:crypto.sign(null,digest('shyvoting-reconcile-identity-v1',payload),privateKey).toString('base64')};
+  const chainPayload = Buffer.from(JSON.stringify(voteChainBinding(data, oldID))).toString('base64');
+  return {payload,identity_signature:crypto.sign(null,digest('shyvoting-reconcile-identity-v1',payload),privateKey).toString('base64'),
+    chain_payload:chainPayload,chain_identity_signature:crypto.sign(null,digest(VOTE_CHAIN_CONTRACT+'-identity',chainPayload),privateKey).toString('base64')};
 }
+// Returns the chain proof's recovery ({payload, identity_signature, reconciliation_signature}).
 function verifyRecoveryApproval(data, approval, identityKey, reconcileKey, now = Math.floor(Date.now()/1000)) {
   if (!approval || !reconcileKey || typeof approval.payload !== 'string' || approval.payload.length > 16384) throw Error('Missing recovery co-authorization');
   const message=JSON.parse(Buffer.from(approval.payload,'base64').toString('utf8'));
@@ -17,7 +27,13 @@ function verifyRecoveryApproval(data, approval, identityKey, reconcileKey, now =
     JSON.stringify(message.new_choices) !== JSON.stringify(data.new_choices || [])) throw Error('Recovery scope mismatch');
   if(!pq.verify(identityKey,digest('shyvoting-reconcile-identity-v1',approval.payload),approval.identity_signature) ||
     !pq.verify(reconcileKey,digest('shyvoting-reconcile-v1',approval.payload),approval.reconciliation_signature)) throw Error('Invalid recovery co-authorization');
-  return message;
+  if (typeof approval.chain_payload !== 'string' || approval.chain_payload.length > 16384) throw Error('Missing recovery co-authorization');
+  let chain;
+  try { chain=JSON.parse(Buffer.from(approval.chain_payload,'base64').toString('utf8')); } catch { throw Error('Recovery scope mismatch'); }
+  if (JSON.stringify(chain) !== JSON.stringify(voteChainBinding(data, data.old_submission_id))) throw Error('Recovery scope mismatch');
+  if(!pq.verify(identityKey,digest(VOTE_CHAIN_CONTRACT+'-identity',approval.chain_payload),approval.chain_identity_signature) ||
+    !pq.verify(reconcileKey,digest(VOTE_CHAIN_CONTRACT,approval.chain_payload),approval.chain_reconciliation_signature)) throw Error('Invalid recovery co-authorization');
+  return {payload:approval.chain_payload,identity_signature:approval.chain_identity_signature,reconciliation_signature:approval.chain_reconciliation_signature};
 }
 // Every two-list core's recovery (store, chat, cam): the same two signatures
 // over its own contract, so a voting approval never passes as a two-list one
@@ -30,10 +46,21 @@ function twoListBinding(core, op, data) {
   return {core,scoping_id:data.scoping_id,identity_hash:data.identity_hash,old_submission_id:data.old_submission_id,device_pub_key:data.device_pub_key,
     op,submission_nonce:data.submission_nonce,payload_hash:payloadHashOf(data, op)};
 }
+// The chain-facing approval: the same change without the identity hash (which
+// must never reach the ledger next to an entry), signed by this enclave and
+// co-signed by the RA; the chain checks both (core protocol/submission/proofs.go).
+const CHAIN_CONTRACT = 'shyware-two-list-chain-reconcile-v1';
+function chainBinding(core, op, data) {
+  const { identity_hash, ...rest } = twoListBinding(core, op, data);
+  return { contract: CHAIN_CONTRACT, ...rest };
+}
 function createTwoListRecoveryApproval(core, op, data, privateKey, now = Math.floor(Date.now()/1000)) {
   const payload = Buffer.from(JSON.stringify({contract:'shyware-two-list-reconcile-v1',...twoListBinding(core, op, data),expires_at:now+180})).toString('base64');
-  return {payload,identity_signature:crypto.sign(null,digest('shyware-two-list-reconcile-identity-v1',payload),privateKey).toString('base64')};
+  const chainPayload = Buffer.from(JSON.stringify(chainBinding(core, op, data))).toString('base64');
+  return {payload,identity_signature:crypto.sign(null,digest('shyware-two-list-reconcile-identity-v1',payload),privateKey).toString('base64'),
+    chain_payload:chainPayload,chain_identity_signature:crypto.sign(null,digest(CHAIN_CONTRACT+'-identity',chainPayload),privateKey).toString('base64')};
 }
+// Returns the chain proof's recovery ({payload, identity_signature, reconciliation_signature}).
 function verifyTwoListRecoveryApproval(core, op, data, approval, identityKey, reconcileKey, now = Math.floor(Date.now()/1000)) {
   if (!approval || !reconcileKey || typeof approval.payload !== 'string' || approval.payload.length > 16384) throw Error('Missing recovery co-authorization');
   let message;
@@ -43,7 +70,14 @@ function verifyTwoListRecoveryApproval(core, op, data, approval, identityKey, re
     TWO_LIST_FIELDS.some(field=>message[field] !== want[field])) throw Error('Recovery scope mismatch');
   if(!pq.verify(identityKey,digest('shyware-two-list-reconcile-identity-v1',approval.payload),approval.identity_signature) ||
     !pq.verify(reconcileKey,digest('shyware-two-list-reconcile-v1',approval.payload),approval.reconciliation_signature)) throw Error('Invalid recovery co-authorization');
-  return message;
+  if (typeof approval.chain_payload !== 'string' || approval.chain_payload.length > 16384) throw Error('Missing recovery co-authorization');
+  let chain;
+  try { chain=JSON.parse(Buffer.from(approval.chain_payload,'base64').toString('utf8')); } catch { throw Error('Recovery scope mismatch'); }
+  const chainWant = chainBinding(core, op, data);
+  if (Object.keys(chain).length !== Object.keys(chainWant).length || Object.keys(chainWant).some(f=>chain[f] !== chainWant[f])) throw Error('Recovery scope mismatch');
+  if(!pq.verify(identityKey,digest(CHAIN_CONTRACT+'-identity',approval.chain_payload),approval.chain_identity_signature) ||
+    !pq.verify(reconcileKey,digest(CHAIN_CONTRACT,approval.chain_payload),approval.chain_reconciliation_signature)) throw Error('Invalid recovery co-authorization');
+  return {payload:approval.chain_payload,identity_signature:approval.chain_identity_signature,reconciliation_signature:approval.chain_reconciliation_signature};
 }
 function approvedBiometricDecision(decision) {
   const live=decision.liveness || decision.liveness_checks;

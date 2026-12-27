@@ -56,8 +56,14 @@ test('submit, replay, replace and withdraw by the owner', () => {
   assert.equal(release.new_enrollments, 2);
   assert.deepEqual(release.participants.map(p => p.identity_hash), [alice.identity, bob.identity].sort());
   assert.ok(release.submissions[0].submission_id < release.submissions[1].submission_id, 'sorted independently');
-  assert.ok(!JSON.stringify(release).includes(alice.d.pub), 'no device key in the release');
-  assert.ok(!JSON.stringify(release).includes(a1.data.submission_nonce), 'no nonce in the release');
+  const lists = JSON.stringify({ submissions: release.submissions, participants: release.participants });
+  assert.ok(!lists.includes(alice.d.pub), 'no device key in either list');
+  assert.ok(!lists.includes(a1.data.submission_nonce), 'no nonce in either list');
+  // The chain re-checks each change against the device's own signature; a
+  // change names no identity hash.
+  assert.equal(release.changes.length, 2);
+  assert.ok(release.changes.some(c => c.op === 'submit' && c.device_pub_key === alice.d.pub && c.device_sig === a1.data.device_sig));
+  assert.ok(!JSON.stringify(release.changes).includes(alice.identity) && !JSON.stringify(release.changes).includes(bob.identity), 'no identity hash in the changes');
 
   const after = snapshotOf(release.submissions, release.participants);
   assert.equal(build(after, [a1]).new_enrollments, 0, 'a replayed submit is a no-op');
@@ -165,7 +171,8 @@ test('recovery: a new key replaces or withdraws a lost key\'s entry only with th
   const fresh = participant('alice'); // the same person, re-verified on a new phone: a new key, the same identity hash
   const authorize = (env, { core = 'store', op = env.op, raKey = ra.privateKey } = {}) => {
     const a = approvals.createTwoListRecoveryApproval(core, op, env.data, enclave.privateKey);
-    return { ...env, data: { ...env.data, recovery_authorization: { ...a, reconciliation_signature: crypto.sign(null, domain('shyware-two-list-reconcile-v1', a.payload), raKey).toString('base64') } } };
+    return { ...env, data: { ...env.data, recovery_authorization: { ...a, reconciliation_signature: crypto.sign(null, domain('shyware-two-list-reconcile-v1', a.payload), raKey).toString('base64'),
+      chain_reconciliation_signature: crypto.sign(null, domain('shyware-two-list-chain-reconcile-v1', a.chain_payload), raKey).toString('base64') } } };
   };
   const withRA = (snapshot, subs) => buildTwoListRelease({ core: 'store', tenant: 'keybox', snapshot, submissions: subs, authorityPublicKey: enclave.publicKey, beacons, reconcileKey: ra.publicKey });
 
@@ -175,6 +182,10 @@ test('recovery: a new key replaces or withdraws a lost key\'s entry only with th
   assert.ok(replaced.submissions.some(s => s.submission_id === fresh.idOf(a2) && s.owner_hash === fresh.owner), 'the new key owns the replacement');
   assert.ok(!replaced.submissions.some(s => s.submission_id === lost.idOf(a1)));
   assert.equal(replaced.participants.length, 2, 'count-match holds');
+  const rc = replaced.changes.find(c => c.op === 'replace');
+  assert.ok(rc.recovery && !Buffer.from(rc.recovery.payload, 'base64').toString().includes(lost.identity), 'the chain approval names no identity');
+  const missingChain = authorize(a2); delete missingChain.data.recovery_authorization.chain_reconciliation_signature;
+  assert.throws(() => withRA(after, [missingChain]), /Invalid recovery/, 'the RA must co-sign the chain approval too');
 
   assert.throws(() => withRA(after, [authorize(a2, { raKey: crypto.generateKeyPairSync('ml-dsa-65').privateKey })]), /Invalid recovery/, 'only the tenant\'s RA co-signs');
   assert.throws(() => build(after, [authorize(a2)]), /Missing recovery/, 'no RA key, no recovery');

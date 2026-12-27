@@ -33,6 +33,9 @@ const DOMAINS = {
   },
 };
 const MAX_PAYLOAD_BYTES = 64 * 1024;
+// One release carries at most this many changes, each proven to the chain by
+// its device's own signature (core protocol/submission/proofs.go MaxReleaseChanges).
+const MAX_CHANGES = 32;
 const hex32 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
 const deviceKey = value => typeof value === 'string' && pq.PUB_HEX.test(value);
@@ -78,12 +81,17 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
   if (records.contract !== spec.domain + '-records-v1' || !period?.period_id || period.status !== 'open') fail('Scope is not open');
   const scopingID = period.period_id;
   if (recordsRoot(spec.domain, scopingID, snapshot.records) !== snapshot.records_root) fail('Snapshot commitment mismatch');
-  if (!Array.isArray(submissions) || !submissions.length || submissions.length > 256) fail('Invalid admission batch');
+  if (!Array.isArray(submissions) || !submissions.length || submissions.length > MAX_CHANGES) fail('Invalid admission batch');
   const scope = `${tenant}/${core}/${scopingID}`;
   const entries = new Map(records.submissions.map(s => [s.submission_id, { ...s }]));
   const participants = new Map(records.participants.map(p => [p.identity_hash, { ...p }]));
   if (entries.size !== records.submissions.length || participants.size !== records.participants.length || entries.size !== participants.size) fail('Invalid two-list snapshot');
   let newEnrollments = 0;
+  const changes = [];
+  // The chain re-checks each change against the device's own signature.
+  const proof = (op, data, id, payloadJSON, recovery) => changes.push({ op, ...(op !== 'withdraw' ? { submission_id: id } : {}),
+    ...(op !== 'submit' ? { old_submission_id: data.old_submission_id } : {}), device_pub_key: data.device_pub_key, submission_nonce: data.submission_nonce,
+    beacon_block_hash: data.beacon_block_hash, ...(op !== 'withdraw' ? { payload_json: payloadJSON } : {}), device_sig: data.device_sig, ...(recovery ? { recovery } : {}) });
   for (const [submissionIndex, envelope] of submissions.entries()) {
     try {
       const { op, data } = envelope || {};
@@ -112,6 +120,7 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
         entries.set(id, { submission_id: id, payload, owner_hash: owner });
         participants.set(data.identity_hash, { identity_hash: data.identity_hash });
         newEnrollments++;
+        proof(op, data, id, payloadJSON);
         continue;
       }
       const old = entries.get(data.old_submission_id);
@@ -121,12 +130,13 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
       // reconciling authority's co-signature, bound to this op, stand in for
       // the old key. The RA signs only for an entry in this identity's linkage.
       const recovered = data.recovery_authorization !== undefined;
-      if (recovered) require('./recoveryAuthorizations.cjs').verifyTwoListRecoveryApproval(core, op, data, data.recovery_authorization, authorityPublicKey, reconcileKey, now);
+      const chainRecovery = recovered ? require('./recoveryAuthorizations.cjs').verifyTwoListRecoveryApproval(core, op, data, data.recovery_authorization, authorityPublicKey, reconcileKey, now) : null;
       if (!old || (!recovered && old.owner_hash !== owner) || !participants.has(data.identity_hash)) fail('Does not own an active submission');
       entries.delete(data.old_submission_id);
-      if (op === 'withdraw') { participants.delete(data.identity_hash); continue; }
+      if (op === 'withdraw') { participants.delete(data.identity_hash); proof(op, data, id, null, chainRecovery); continue; }
       if (entries.has(id)) fail('Replacement already exists');
       entries.set(id, { submission_id: id, payload, owner_hash: owner });
+      proof(op, data, id, payloadJSON, chainRecovery);
     } catch (error) { error.submissionIndex = submissionIndex; throw error; }
   }
   if (entries.size !== participants.size) fail('Admission broke count-match');
@@ -135,6 +145,7 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
     submissions: [...entries.values()].sort((a, b) => (a.submission_id < b.submission_id ? -1 : 1)),
     participants: [...participants.values()].sort((a, b) => (a.identity_hash < b.identity_hash ? -1 : 1)),
     new_enrollments: newEnrollments,
+    ...(changes.length ? { changes } : {}),
   };
 }
 
@@ -146,4 +157,4 @@ function signTwoListRelease(core, release, privateKey) {
   return { type: spec.txType, data: release, signature: crypto.sign(null, message, privateKey).toString('base64') };
 }
 
-module.exports = { DOMAINS, deviceMessage, ownerHash, recordsRoot, buildTwoListRelease, signTwoListRelease, admissionFailureCode };
+module.exports = { MAX_CHANGES, DOMAINS, deviceMessage, ownerHash, recordsRoot, buildTwoListRelease, signTwoListRelease, admissionFailureCode };

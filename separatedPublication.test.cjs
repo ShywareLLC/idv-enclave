@@ -42,7 +42,13 @@ test('cast, replace, withdraw and retry preserve independent lists',()=>{
  const wire=signSeparatedRelease(first,authority.privateKey);
  assert.equal(crypto.verify(null,crypto.createHash('sha256').update('shyvoting-separated-release-v1\0').update(JSON.stringify(wire.data)).digest(),authority.publicKey,Buffer.from(wire.signature,'base64')),true);
  const serialized=JSON.stringify(wire);
- for(const field of ['submission_nonce','voter_pub_key"','voter_sig','idv_attestation_sig','didit_session_id','old_submission_id'])assert.equal(serialized.includes(field),false,field);
+ for(const field of ['submission_nonce','idv_attestation_sig','didit_session_id','old_submission_id','identity_hash":"'+identity])assert.equal(JSON.stringify({...wire.data,participants:[]}).includes(field),false,field);
+ // The lists carry no device key, signature or nonce; the changes carry the
+ // device's own proof for the chain and no identity.
+ const lists=JSON.stringify({ballots:wire.data.ballots,participants:wire.data.participants});
+ for(const field of ['voter_pub_key"','voter_sig','nonce'])assert.equal(lists.includes(field),false,field);
+ assert.ok(wire.data.changes.every(c=>c.voter_pub_key&&c.voter_sig)&&!JSON.stringify(wire.data.changes).includes(identity),'changes: device proof, no identity');
+ assert.ok(serialized.length>0);
 });
 
 test('gate rejects forged authorization, stale entropy, wrong ownership and invalid choices',()=>{
@@ -159,5 +165,6 @@ test('sealed poll: commitments while open, reveals while paused, abstain when un
  const opened=build(pausedState,[reveal(['yes'])]);
  assert.deepEqual(opened.ballots[0].choices,['yes']);assert.equal(opened.ballots[0].salt,salt);assert.equal(opened.ballots[0].commitment,commitment);
  assert.equal(opened.new_enrollments,0);assert.deepEqual(opened.participants,first.participants);
- assert.equal(JSON.stringify(opened).includes(voter),false);
+ assert.equal(JSON.stringify({ballots:opened.ballots,participants:opened.participants}).includes(voter),false);
+ assert.equal(opened.changes[0].type,8);assert.equal(opened.changes[0].voter_pub_key,voter,'the reveal carries its key\'s proof for the chain');
 });

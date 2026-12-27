@@ -103,7 +103,7 @@ function installVoteRecovery({app,db,authorize,checkDiditSession,documentIdentit
    if(!records.voters.some(v=>v.identity_hash===verified.hash))return res.status(404).json({error:'No active vote exists for this participant'});
    const oldID=req.body.old_submission_id||await historicalTarget(verified,data.scoping_id,enrollment_session_id,records);
    if(!records.votes.some(v=>v.ballot_id===oldID))return res.status(409).json({error:'Recovery target changed; retry'});
-   const operationHash=crypto.createHash('sha256').update(JSON.stringify({poll:data.scoping_id,oldID,nonce:data.new_submission_nonce,choices:data.new_choices})).digest('hex');
+   const operationHash=crypto.createHash('sha256').update(JSON.stringify({poll:data.scoping_id,oldID,nonce:data.new_submission_nonce,choices:data.new_choices,...(data.commitment?{commitment:data.commitment}:{})})).digest('hex');
    if(row.operation_hash&&row.operation_hash!==operationHash)return res.status(428).json({error:'A new biometric verification is required for this operation'});
    db.prepare('UPDATE vote_recovery_sessions SET operation_hash=? WHERE session_id=?').run(operationHash,session_id);
    db.prepare('INSERT OR IGNORE INTO authorized_vote_devices(poll_id,identity_hash,voter_pub_key) VALUES (?,?,?)').run(data.scoping_id,verified.hash,data.voter_pub_key);

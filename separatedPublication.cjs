@@ -91,7 +91,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
   if (records.contract !== 'shyvoting-inspection-v1' || !poll?.poll_id || (!open && !options.removalOnly && !revealBatch)) fail('Poll is not open');
   const expectedRoot = hash(Buffer.from('shyvoting-state-v2:poll:' + poll.poll_id + '\0' + snapshot.records));
   if (expectedRoot !== snapshot.records_root) fail('Snapshot commitment mismatch');
-  if (!Array.isArray(submissions) || submissions.length > 256 || (options.removalOnly ? submissions.length : !submissions.length)) fail('Invalid admission batch');
+  if (!Array.isArray(submissions) || submissions.length > 32 || (options.removalOnly ? submissions.length : !submissions.length)) fail('Invalid admission batch');
   const ballots = new Map(records.votes.map(vote => [vote.ballot_id, { ...vote }]));
   const participants = new Map(records.voters.map(voter => [voter.identity_hash, { ...voter }]));
   if (ballots.size !== records.votes.length || participants.size !== records.voters.length || ballots.size !== participants.size) fail('Invalid two-list snapshot');
@@ -101,6 +101,10 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
   if (options.removalOnly && !removed) fail('Nothing to remove');
   let newEnrollments = 0;
   const usedSessions = new Set();
+  // The chain re-checks each change against the voter key's own signature
+  // (core domain/state/separated_release.go); a change names no identity.
+  const changes = [];
+  const proof = (type, data, fields) => changes.push({ type, voter_pub_key: data.voter_pub_key, voter_sig: data.voter_sig, ...fields });
   for (const [submissionIndex, envelope] of submissions.entries()) {
     try {
     const data = envelope.data;
@@ -120,6 +124,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
         fail('Reveal does not match the commitment');
       }
       ballots.set(target.ballot_id, { ...target, choices: [...choices], salt: data.salt });
+      proof(8, data, { old_ballot_id: target.ballot_id, choices: [...choices], salt: data.salt });
       continue;
     }
     if (![2, 6].includes(envelope.type) || data?.scoping_id !== poll.poll_id) fail('Unsupported admission envelope');
@@ -155,15 +160,17 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
       // Supplemental authorization must not override the original device's ownership.
       if (recovered && target?.voter_pub_key_hash !== owner) owner = recovered.owner_hash;
     }
+    let chainRecovery = null;
     if (envelope.type === 6 && data.recovery_authorization) {
-      require('./recoveryAuthorizations.cjs').verifyRecoveryApproval(data, data.recovery_authorization, authorityPublicKey, reconciliationKey, now);
+      chainRecovery = require('./recoveryAuthorizations.cjs').verifyRecoveryApproval(data, data.recovery_authorization, authorityPublicKey, reconciliationKey, now);
       const previous = ballots.get(data.old_submission_id) || ballots.get(ballotID);
       if (!previous) fail('Recovery target is absent');
-      // On a sealed poll the recovered ballot passes to the approved new key:
-      // the old key is gone, and only the owner's key can reveal while paused.
-      if (sealed) recordOwner = owner;
+      // The recovered ballot passes to the approved new key: the old key is
+      // gone, and the chain checks every later change against the new one.
+      recordOwner = owner;
       owner = previous.voter_pub_key_hash;
     }
+    const change = { nonce, beacon_block_hash: data.beacon_block_hash, ...(sealedCast ? { commitment } : { choices: [...choices] }), ...(chainRecovery ? { recovery: chainRecovery } : {}) };
     // What the ballot says: its choices, or on a sealed poll its commitment.
     const directed = sealedCast || choices.length > 0;
     const sameDirection = existing => sealed ? existing.commitment === commitment : JSON.stringify(existing.choices) === JSON.stringify(choices);
@@ -177,6 +184,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
         usedSessions.add(data.didit_session_id);
       }
       newEnrollments++;
+      proof(2, data, { ballot_id: ballotID, ...change });
     } else {
       const existing = ballots.get(ballotID);
       if (directed && existing && participants.has(data.identity_hash) && existing.voter_pub_key_hash === (recordOwner || owner) && sameDirection(existing) && sameWeight(existing, weighted, data)) continue;
@@ -185,6 +193,7 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
       if (!old || old.voter_pub_key_hash !== owner || !participants.has(data.identity_hash)) fail('Update does not own an active ballot');
       if (ballotID !== data.old_submission_id && ballots.has(ballotID)) fail('Replacement ballot ID already exists');
       ballots.delete(data.old_submission_id);
+      proof(6, data, { ...(directed ? { ballot_id: ballotID } : {}), old_ballot_id: data.old_submission_id, ...change });
       if (!directed) { participants.delete(data.identity_hash); continue; }
     }
     const record = { ballot_id: ballotID, choices: [...choices], ...(weighted ? { weight: data.weight } : {}), voter_pub_key_hash: recordOwner || owner, ...(sealed ? { commitment } : {}) };
@@ -195,7 +204,8 @@ function buildSeparatedRelease(snapshot, submissions, authorityPublicKey, beacon
   if (ballots.size !== participants.size) fail('Admission broke count-match');
   const release = { contract: 'shyvoting-separated-release-v1', scoping_id: poll.poll_id, expected_records_root: expectedRoot,
     ballots: [...ballots.values()].sort((a, b) => a.ballot_id.localeCompare(b.ballot_id)),
-    participants: [...participants.values()].sort((a, b) => a.identity_hash.localeCompare(b.identity_hash)), new_enrollments: newEnrollments };
+    participants: [...participants.values()].sort((a, b) => a.identity_hash.localeCompare(b.identity_hash)), new_enrollments: newEnrollments,
+    ...(changes.length ? { changes } : {}) };
   return release;
 }
 

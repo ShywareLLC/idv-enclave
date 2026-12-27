@@ -60,14 +60,15 @@ test('after an erase, a new key updates the old ballot only with both recovery a
  change.data.recovery_authorization={...a};
  assert.throws(()=>build(snap,[change],ra.publicKey),/co-authorization/);
  change.data.recovery_authorization.reconciliation_signature=crypto.sign(null,crypto.createHash('sha256').update('shyvoting-reconcile-v1\0'+a.payload).digest(),ra.privateKey).toString('base64');
+ change.data.recovery_authorization.chain_reconciliation_signature=crypto.sign(null,crypto.createHash('sha256').update('shyvoting-chain-reconcile-v1\0'+a.chain_payload).digest(),ra.privateKey).toString('base64');
  const out=build(snap,[change],ra.publicKey);
  assert.equal(out.ballots.length,1);assert.equal(out.participants.length,1);
  assert.deepEqual(out.ballots[0].choices,['no']);
- assert.equal(out.ballots[0].voter_pub_key_hash,old.voter_pub_key_hash,'the ballot keeps its owner; it was never disenrolled');
+ assert.notEqual(out.ballots[0].voter_pub_key_hash,old.voter_pub_key_hash,'the recovered ballot passes to the new key');
  // The tenant authority can't stand in for the reconciling authority.
  const forged=envelope(6,second,'e'.repeat(64),['no'],{old:old.ballot_id});
  const b=createRecoveryApproval(forged.data,old.ballot_id,'',enclave.privateKey,100);
- forged.data.recovery_authorization={...b,reconciliation_signature:crypto.sign(null,crypto.createHash('sha256').update('shyvoting-reconcile-v1\0'+b.payload).digest(),authority.privateKey).toString('base64')};
+ forged.data.recovery_authorization={...b,reconciliation_signature:crypto.sign(null,crypto.createHash('sha256').update('shyvoting-reconcile-v1\0'+b.payload).digest(),authority.privateKey).toString('base64'),chain_reconciliation_signature:crypto.sign(null,crypto.createHash('sha256').update('shyvoting-chain-reconcile-v1\0'+b.chain_payload).digest(),authority.privateKey).toString('base64')};
  assert.throws(()=>build(snap,[forged],ra.publicKey),/co-authorization/);
 });
 
