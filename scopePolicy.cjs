@@ -24,7 +24,8 @@ const RECOVERY = (core, id) => core === "recovery" && id === "holder";
 const RECEIVE = (core, id) => core === "notes" && id === "receive";
 // "<tenant>/membership/<commitment>": one device's registration in the member
 // registry zk polls prove membership in (membershipPublication.cjs), scoped to
-// its commitment; IDV providers only, as voting is.
+// its commitment. Sign-in tenants register too: a config chooses its identity
+// source, and sign-in can anchor any core.
 const REGISTRY = (core, id) => core === "membership" && /^[0-9a-f]{64}$/.test(id);
 const POLICY = {
   didit: {
@@ -38,7 +39,7 @@ const POLICY = {
     wallet: (core, id) => ["voting", "store", "chat", "wire"].includes(core) || RECEIVE(core, id) || RECOVERY(core, id) || REGISTRY(core, id),
   },
   oidc: {
-    none: (core, id) => ["voting", "store", "chat", "cam"].includes(core) || RECEIVE(core, id) || RECOVERY(core, id),
+    none: (core, id) => ["voting", "store", "chat", "cam"].includes(core) || RECEIVE(core, id) || RECOVERY(core, id) || REGISTRY(core, id),
   },
 };
 const CORES = ["store", "chat", "recovery", "voting", "notes", "cam", "membership"];

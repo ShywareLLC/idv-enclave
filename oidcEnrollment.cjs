@@ -73,7 +73,7 @@ function accountHolderRef(issuer, sub, tenant) {
 // the id, and the gate checks it is the submission's. A cam scope (a channel)
 // enrolls one stream the same way.
 function enrollAccount({ scope, device_pub_key, message_nonce }, { issuer, sub }, privateKey, { weight } = {}) {
-  if (typeof scope !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,62}\/((store|chat|voting|cam)\/[A-Za-z0-9._:-]{1,128}|recovery\/holder|notes\/receive)$/.test(scope)) throw new Error('Invalid scope');
+  if (typeof scope !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,62}\/((store|chat|voting|cam)\/[A-Za-z0-9._:-]{1,128}|recovery\/holder|notes\/receive|membership\/[0-9a-f]{64})$/.test(scope)) throw new Error('Invalid scope');
   if (typeof device_pub_key !== 'string' || !require('./pqKey.cjs').PUB_HEX.test(device_pub_key)) throw new Error('Invalid device key');
   if (typeof sub !== 'string' || !sub || typeof issuer !== 'string') throw new Error('Invalid ID token');
   const chat = ['chat', 'cam'].includes(scope.split('/')[1]);

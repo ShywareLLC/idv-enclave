@@ -1161,7 +1161,7 @@ async function admitMembership(req, res) {
   try {
     let snapshot, beacons, enrollmentScope;
     if (shared) {
-      [snapshot, beacons] = await Promise.all([ledgerQuery(rpc, `/${tenant}/voting/membership`), ledgerBeacons(rpc)]);
+      [snapshot, beacons] = await Promise.all([ledgerQuery(rpc, `/${tenant}/members/registry`), ledgerBeacons(rpc)]);
       enrollmentScope = (c) => `${tenant}/membership/${c}`;
     } else {
       const base = RELAY_BASE_URL.replace(/\/$/, "");
@@ -1625,6 +1625,54 @@ app.post("/entry/owner", async (req, res) => {
   if (many !== undefined) return res.json({ owned });
   if (!owned.length) return res.status(404).json({ error: "Not your entry", code: "not_owner" });
   return res.json({ statement: owned[0].statement, signature: owned[0].signature });
+});
+
+// POST /membership/suspend {ledger, tenant, suspend: [C] | keep: [C], ...proof}:
+// a person suspends their own devices' privileges (core protocol/registry
+// Suspend, tx 17), e.g. every device but this one after a theft. The proof is
+// the tenant's identity source, as for registering: an ID token from its
+// sign-in (provider "none") or a Didit device proof. Only this enclave can
+// tell which registrations are the person's (each one's identity hash is over
+// "<tenant>/membership/<C>"); the signed tx goes back to the caller, who posts
+// it to /v1/<tenant>/members/tx. Registering a device again resumes it.
+app.post("/membership/suspend", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const { ledger, tenant, suspend, keep } = req.body || {};
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  const list = suspend !== undefined ? suspend : keep;
+  if (!rpc || !TENANT_ID.test(String(tenant || "")) || (suspend === undefined) === (keep === undefined) || !Array.isArray(list) || list.length > 256 ||
+    list.some((c) => !/^[0-9a-f]{64}$/.test(String(c))) || (suspend !== undefined && !list.length)) {
+    return res.status(400).json({ error: "Invalid suspension request" });
+  }
+  let manifest;
+  try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
+  if (manifest === null) return res.status(404).json({ error: "Unknown tenant" });
+  const hashes = require("./identityHash.cjs");
+  const scopeOf = (c) => `${tenant}/membership/${c}`;
+  let memberOf;
+  if (manifest?.identity?.provider === "none") {
+    const acct = await signedInAccount(req, res, tenant, ledger);
+    if (!acct) return;
+    memberOf = (c) => hashes.accountIdentityHashOf(acct.issuer, acct.sub, scopeOf(c));
+  } else if (manifest?.identity?.provider === "didit") {
+    const { provenDocument } = require("./identusAdmission.cjs");
+    const documentKey = provenDocument(db, { ...req.body, scope: `${tenant}/membership/registry` });
+    if (!documentKey) return res.status(403).json({ error: "This device isn't enrolled with Didit for this tenant, or the request is stale", code: "device_not_enrolled" });
+    memberOf = (c) => hashes.identityHashOf(documentKey, scopeOf(c));
+  } else {
+    return res.status(403).json({ error: "This tenant's identity provider has no device suspension", code: "scope_refused" });
+  }
+  const M = require("./membershipPublication.cjs");
+  const chosen = new Set(list);
+  try {
+    const snapshot = await ledgerQuery(rpc, `/${tenant}/members/registry`);
+    const suspension = M.buildMembershipSuspension({ snapshot, memberOf, pick: (c) => (suspend !== undefined ? chosen.has(c) : !chosen.has(c)) });
+    return res.json(M.signMembershipSuspension(suspension, PRIVATE_KEY_OBJ));
+  } catch (error) {
+    if (error.message === "Nothing to suspend") return res.status(404).json({ error: "None of these registrations are yours", code: "not_owner" });
+    if (error.message === "Too many registrations at once") return res.status(400).json({ error: error.message });
+    return res.status(error.notFound ? 404 : 503).json({ error: "Registry unavailable" });
+  }
 });
 
 // POST /attest is installed by voteShareGrants.cjs (installVoteShareRoutes):

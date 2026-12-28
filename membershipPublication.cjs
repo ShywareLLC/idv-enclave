@@ -22,6 +22,7 @@ const pq = require("./pqKey.cjs");
 const { enrollmentMessage } = require("./separatedPublication.cjs");
 
 const CONTRACT = "shyware-membership-release-v1";
+const SUSPEND_CONTRACT = "shyware-membership-suspend-v1";
 const MAX = 256;
 // KoalaBear's modulus: a commitment is 8 canonical field elements (u32 LE).
 const P = 0x7f000001;
@@ -90,10 +91,35 @@ function buildMembershipRelease({ snapshot, submissions, authorityPublicKey, bea
   return { contract: CONTRACT, expected_root: snapshot.root, commitments: commitments.sort(), members: newMembers.sort() };
 }
 
+// A suspension (core protocol/registry Suspend, tx 17): the person's chosen
+// registrations leave both lists. Only this enclave can tell which are theirs:
+// memberOf(C) is the identity hash the person's registration of C would carry
+// ("<tenant>/membership/<C>"), and a registration is theirs when the registry
+// lists both. pick(C) chooses among them (suspend these, or all but these).
+function buildMembershipSuspension({ snapshot, memberOf, pick }) {
+  if (!snapshot || !hex32(snapshot.root) || !Array.isArray(snapshot.leaves) || !Array.isArray(snapshot.members)) fail("Invalid registry snapshot");
+  const members = new Set(snapshot.members);
+  const commitments = [], suspended = [];
+  for (const c of snapshot.leaves) {
+    const m = memberOf(c);
+    if (members.has(m) && pick(c)) { commitments.push(c); suspended.push(m); }
+  }
+  if (!commitments.length) fail("Nothing to suspend");
+  if (commitments.length > MAX) fail("Too many registrations at once");
+  return { contract: SUSPEND_CONTRACT, expected_root: snapshot.root, commitments: commitments.sort(), members: suspended.sort() };
+}
+
+function signMembershipSuspension(suspension, privateKey) {
+  const data = JSON.stringify(suspension);
+  const message = crypto.createHash("sha256").update(SUSPEND_CONTRACT + "\0").update(data).digest();
+  return { type: 17, data: suspension, signature: crypto.sign(null, message, privateKey).toString("base64") };
+}
+
 function signMembershipRelease(release, privateKey) {
   const data = JSON.stringify(release);
   const message = crypto.createHash("sha256").update(CONTRACT + "\0").update(data).digest();
   return { type: 16, data: release, signature: crypto.sign(null, message, privateKey).toString("base64") };
 }
 
-module.exports = { CONTRACT, registrationMessage, canonicalCommitment, buildMembershipRelease, signMembershipRelease, admissionFailureCode };
+module.exports = { CONTRACT, SUSPEND_CONTRACT, registrationMessage, canonicalCommitment, buildMembershipRelease, signMembershipRelease,
+  buildMembershipSuspension, signMembershipSuspension, admissionFailureCode };

@@ -74,3 +74,26 @@ test("the gate refuses what the chain would", () => {
   replace.op = "replace";
   rejects(() => build(empty, [replace]), "invalid_envelope");
 });
+
+test("a person suspends only their own registrations, chosen or all but one", () => {
+  const who = (name) => (c) => crypto.createHash("sha256").update(`id:${name}\n${scope(c)}`).digest("hex");
+  const [laptop, phone, tablet, bobs] = ["laptop", "phone", "tablet", "bob"].map(commitment);
+  const snapshot = { root: "f".repeat(64), leaves: [laptop, phone, tablet, bobs],
+    members: [who("alice")(laptop), who("alice")(phone), who("alice")(tablet), who("bob")(bobs)].sort() };
+
+  // All but this device (a theft): Bob's registration is never touched.
+  const s = M.buildMembershipSuspension({ snapshot, memberOf: who("alice"), pick: (c) => c !== laptop });
+  assert.equal(s.contract, M.SUSPEND_CONTRACT);
+  assert.equal(s.expected_root, snapshot.root);
+  assert.deepEqual(s.commitments, [phone, tablet].sort());
+  assert.deepEqual(s.members, [who("alice")(phone), who("alice")(tablet)].sort());
+
+  // Bob's commitment, asked for by Alice, isn't hers: nothing to suspend.
+  assert.throws(() => M.buildMembershipSuspension({ snapshot, memberOf: who("alice"), pick: (c) => c === bobs }), /Nothing to suspend/);
+
+  // Signed as the chain checks it: sha256(contract \0 data).
+  const signed = M.signMembershipSuspension(s, authority.privateKey);
+  assert.equal(signed.type, 17);
+  const message = crypto.createHash("sha256").update(M.SUSPEND_CONTRACT + "\0").update(JSON.stringify(signed.data)).digest();
+  assert.ok(crypto.verify(null, message, authority.publicKey, Buffer.from(signed.signature, "base64")));
+});
