@@ -30,10 +30,28 @@ function noteOwner(pointHex, tagHex) {
   });
 }
 
-/** Whether proof shows the holder of every owner (hex, in input order) consents to msg. */
-function verifySpend(proof, owners, msg) {
-  if (!proof?.length || proof.length > 256 * 1024 || !owners.length || owners.length > MAX_INPUTS || owners.some(o => !HEX32.test(o))) return false;
-  return run((x, put) => x.shy_note_verify(put(proof), proof.length, put(Buffer.from(owners.join(''), 'hex')), owners.length, put(msg), msg.length) === 1);
+const MAX_OUTPUTS = 8;
+const MAX_AMOUNT = 2 ** 48 - 1;
+const hexes = list => Buffer.from(list.join(''), 'hex');
+
+/** A note's value commitment: Poseidon2(amount limbs, blind), hex; null if out of range. */
+function noteValue(amount, blindHex) {
+  if (!Number.isSafeInteger(amount) || amount < 0 || amount > MAX_AMOUNT || !HEX32.test(blindHex || '')) return null;
+  return run((x, put, get) => {
+    const o = put(Buffer.alloc(32));
+    return x.shy_note_value(BigInt(amount), put(Buffer.from(blindHex, 'hex')), o) === 0 ? get(o, 32).toString('hex') : null;
+  });
+}
+
+/** Whether proof shows a transfer: the payer holds every input's owner, the
+ *  hidden values balance (inputs + mint = outputs + burn) and lie in range.
+ *  inputs: [{owner, value}] (hex), outputs: [value hex]. */
+function verifyTransfer(proof, inputs, outputs, mint, burn, msg) {
+  if (!proof?.length || proof.length > 256 * 1024 || inputs.length > MAX_INPUTS || !outputs.length || outputs.length > MAX_OUTPUTS) return false;
+  if ([...inputs.flatMap(i => [i.owner, i.value]), ...outputs].some(v => !HEX32.test(v || ''))) return false;
+  if (![mint, burn].every(v => Number.isSafeInteger(v) && v >= 0 && v <= MAX_AMOUNT)) return false;
+  return run((x, put) => x.shy_transfer_verify(put(proof), proof.length, put(hexes(inputs.map(i => i.owner))), put(hexes(inputs.map(i => i.value))), inputs.length,
+    put(hexes(outputs)), outputs.length, BigInt(mint), BigInt(burn), put(msg), msg.length) === 1);
 }
 
 /** A spend secret's point (tests); devices compute their own. */
@@ -41,14 +59,18 @@ function notePoint(secretHex) {
   return run((x, put, get) => { const o = put(Buffer.alloc(32)); x.shy_note_point(put(Buffer.from(secretHex, 'hex')), o); return get(o, 32).toString('hex'); });
 }
 
-/** A spend proof (tests); devices prove natively. inputs: [{secretHex, tagHex}]. */
-function proveSpend(inputs, msg) {
+/** A transfer proof (tests and issuers; devices prove natively).
+ *  inputs: [{secretHex, tagHex, amount, blindHex}], outputs: [{amount, blindHex}]. */
+function proveTransfer(inputs, outputs, mint, burn, msg) {
+  const u64 = v => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v)); return b; };
+  const ins = Buffer.concat(inputs.map(i => Buffer.concat([Buffer.from(i.secretHex, 'hex'), Buffer.from(i.tagHex, 'hex'), u64(i.amount), Buffer.from(i.blindHex, 'hex')])));
+  const outs = Buffer.concat(outputs.map(o => Buffer.concat([u64(o.amount), Buffer.from(o.blindHex, 'hex')])));
   return run((x, put, get) => {
-    const r = x.shy_note_prove(put(Buffer.from(inputs.map(i => i.secretHex).join(''), 'hex')), put(Buffer.from(inputs.map(i => i.tagHex).join(''), 'hex')), inputs.length, put(msg), msg.length, put(require('node:crypto').randomBytes(32)));
+    const r = x.shy_transfer_prove(put(ins), inputs.length, put(outs), outputs.length, BigInt(mint), BigInt(burn), put(msg), msg.length, put(require('node:crypto').randomBytes(32)));
     const n = new DataView(x.memory.buffer).getUint32(r, true);
-    if (!n) throw new Error('invalid spend');
+    if (!n) throw new Error('invalid transfer');
     return get(r + 4, n);
   });
 }
 
-module.exports = { noteOwner, verifySpend, notePoint, proveSpend, MAX_INPUTS };
+module.exports = { noteOwner, noteValue, verifyTransfer, notePoint, proveTransfer, MAX_INPUTS, MAX_OUTPUTS, MAX_AMOUNT };

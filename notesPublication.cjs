@@ -17,41 +17,35 @@
 // decapsulation. The payer knows the point and the tag but not s, so cannot
 // spend what it paid.
 //
+// Every amount is hidden. A note on the ledger is {commitment, amount_ct,
+// kem_ct}: commitment = Poseidon2(amount limbs, blind) (zkNotes.noteValue),
+// amount_ct the amount masked under the KEM shared secret (amountKeys), so
+// only payer and payee read it. Mint and burn amounts are public (the
+// issuance says how much), so supply stays public and exact.
+//
 // Two envelopes, each against one asset's records (scoping_id = asset id;
 // submission_nonce and beacon_block_hash/height as every two-list envelope):
-//   pay   inputs [{note_id, tag, address}] (1 to 8), one zero-knowledge spend
-//         proof that the holder knows s and the tag of every input (zkNotes,
-//         bound to payMessage), outputs [{amount, kem_ct, owner_hash, tag,
-//         address}] summing to the inputs, less a burn when `burn` names a
-//         pending issuance (then the tenant authority co-signs: a burn is a
-//         redemption it settles).
+//   pay   inputs [{note_id, tag, address}] (1 to 8), outputs [{commitment,
+//         amount_ct, kem_ct, owner_hash, tag, address}] (1 to 8) and one
+//         zero-knowledge transfer proof (core zk/membership notes.rs) that the
+//         payer holds every input's spend secret and that the hidden values
+//         balance: inputs = outputs + burn. `burn` names a pending burn
+//         issuance, co-signed by the tenant authority (a redemption it settles).
 //   mint  a pending issuance's delta placed into outputs, signed by a tenant
-//         authority key; the issuance on chain names the outputs' hash
-//         (mint_outputs), so this gate can't place it anywhere else.
-//   recover  a holder who lost the spend secret (a lost phone) moves their
-//         public notes, inputs [note_id] (1 to 32), into outputs for a new
-//         address of the same person. No spend proof is possible: the
-//         approval (recovery_authorization) is this enclave's, after a fresh
-//         Didit scan on the new device, and the tenant's reconciling
-//         authority's, which co-signs only notes paid to addresses that person
-//         registered (recoveryAuthorizations.cjs). Every input's List 2 holder
-//         hash must be that identity's, and every output's address too.
+//         authority key, with the issuer's transfer proof that the outputs'
+//         hidden values total the delta; the issuance on chain names the
+//         outputs' hash (mint_outputs), so this gate can't place it anywhere else.
 // The release names the issuances it applies (`applied`) and carries one
-// `transfers` entry per payment, mint and recovery; the chain verifies each payment's
-// proof and each mint's outputs itself, checks conservation, that spent ids
-// never return and that notes never change.
+// `transfers` entry per pay and mint; the chain verifies each proof itself,
+// that spent ids never return and that notes never change. This gate checks
+// the same proofs first (the same wasm), and never sees an amount.
 //
-// Committed assets (the asset record's committed: true; core shynotes):
-// a note on the ledger is {commitment, amount_ct, kem_ct}, commitment =
-// amountCommitment(asset, amount, blind). The payee derives blind and the
-// amount's mask from the KEM shared secret (amountKeys). Inputs and outputs
-// carry their openings {amount, blind} to this gate, which checks every
-// commitment and conservation and publishes no opening, except a mint's
-// outputs and a redemption's burned notes (whole notes, no change), whose
-// amounts are public anyway (the issuance says how much).
+// No recovery op: a person's devices share the notes keys (device link), and a
+// lost unlocked device is a separate, new-account matter, not a spend path.
 //
 // Residual (same as shystore's gate): the relay that forwards an envelope sees
-// the note ids an address spends and the amounts it pays; the ledger does not.
+// the note ids an address spends; the ledger does not. This gate sees which
+// address each note goes to (for List 2), never how much.
 const crypto = require('node:crypto');
 const pq = require('./pqKey.cjs');
 const { recordsRoot } = require('./twoListPublication.cjs');
@@ -61,17 +55,13 @@ const DOMAIN = 'shynotes';
 const TX_RELEASE = 3;
 const KEM_PUB_BYTES = 1184;
 const KEM_CT_BYTES = 1088;
-const MAX_SUPPLY = 2 ** 53 - 1;
-const MAX_NOTES = 64;
 const ASSET_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-const MAX_RELEASE_PAYS = 6; // core zkmembership.MaxReleaseProofs: ~60 KB per proof
-const MAX_RECOVER_INPUTS = 32; // core shynotes.MaxRecoverInputs
+const MAX_RELEASE_TRANSFERS = 6; // core shynotes.MaxReleaseTransfers: ~65 KB per proof
 const RECEIVE_SCOPE = tenant => `${tenant}/notes/receive`;
 
 const hex32 = v => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
 const sha256 = v => crypto.createHash('sha256').update(v).digest('hex');
 const fail = message => { throw new Error(message); };
-const amountOK = v => Number.isSafeInteger(v) && v >= 1 && v <= MAX_SUPPLY;
 
 function canonicalBase64(value, bytes) {
   if (typeof value !== 'string') return false;
@@ -148,18 +138,12 @@ function holderHash(keys, tenant, asset, identityHash, noteID) {
 
 // What a transfer fixes about its outputs (core shynotes.OutputsHash; the
 // chain recomputes it from the published notes).
-function outputsHash(outputs, committed = false) {
-  return sha256(outputs.map(o => committed
-    ? `${o.owner_hash}:${o.commitment}:${o.amount_ct}:${sha256(String(o.kem_ct))}`
-    : `${o.owner_hash}:${o.amount}:${sha256(String(o.kem_ct))}`).join('\n'));
+function outputsHash(outputs) {
+  return sha256(outputs.map(o => `${o.owner_hash}:${o.commitment}:${o.amount_ct}:${sha256(String(o.kem_ct))}`).join('\n'));
 }
 
-function amountCommitment(asset, amount, blindHex) {
-  return sha256(`shynotes-amount-v1\0${asset}\0${amount}\0${blindHex}`);
-}
-
-// What payer and payee derive from the KEM shared secret for a committed
-// note: the commitment's blind, and the mask over the 8-byte amount.
+// What payer and payee derive from the KEM shared secret: the value
+// commitment's blind (zkNotes.noteValue) and the mask over the 8-byte amount.
 function amountKeys(sharedSecret) {
   const ss = Buffer.from(sharedSecret);
   return { blind: sha256(Buffer.concat([Buffer.from('shynotes-blind-v1\0'), ss])),
@@ -171,14 +155,14 @@ function maskAmount(amount, mask) {
   return b.toString('base64');
 }
 
-// What a payment's spend proof is bound to (core shynotes.PayMessage).
-function payMessage({ asset_id, nonce, beacon_block_hash, issuance_id, input_ids, outputs, committed = false }) {
-  return Buffer.from(sha256(`shynotes-pay-v2\0${asset_id}\0${nonce}\0${beacon_block_hash}\0${issuance_id || ''}\0${(input_ids || []).join(',')}\0${outputsHash(outputs, committed)}`), 'hex');
+// What a transfer's proof is bound to (core shynotes.TransferMessage; op pay or mint).
+function transferMessage(op, { asset_id, nonce, beacon_block_hash, issuance_id, input_ids, outputs }) {
+  return Buffer.from(sha256(`shynotes-${op}-v3\0${asset_id}\0${nonce}\0${beacon_block_hash}\0${issuance_id || ''}\0${(input_ids || []).join(',')}\0${outputsHash(outputs)}`), 'hex');
 }
 
 // What the tenant authority signs (mint, burn).
-function notesMessage(op, { tenant, asset_id, nonce, beacon_block_hash, issuance_id, input_ids, outputs, committed = false }) {
-  return Buffer.from(sha256(`shynotes-${op}-authority-v2\0${tenant}\0${asset_id}\0${nonce}\0${beacon_block_hash}\0${issuance_id || ''}\0${(input_ids || []).join(',')}\0${outputsHash(outputs, committed)}`), 'hex');
+function notesMessage(op, { tenant, asset_id, nonce, beacon_block_hash, issuance_id, input_ids, outputs }) {
+  return Buffer.from(sha256(`shynotes-${op}-authority-v3\0${tenant}\0${asset_id}\0${nonce}\0${beacon_block_hash}\0${issuance_id || ''}\0${(input_ids || []).join(',')}\0${outputsHash(outputs)}`), 'hex');
 }
 
 function noteID(beaconHash, nonce, index) {
@@ -192,28 +176,21 @@ function admissionFailureCode(error) {
     'Invalid nonce or stale ledger beacon': 'invalid_or_expired_beacon',
     'Invalid note': 'invalid_note',
     'Invalid spend proof': 'invalid_spend_proof',
+    'Invalid transfer proof': 'invalid_transfer_proof',
+    'Too many transfers for one release': 'too_many_transfers',
     'Invalid spend point': 'invalid_address',
     'Does not own the note': 'owner_mismatch',
     'Note is not unspent': 'note_spent',
     'Issuance is not pending': 'issuance_not_pending',
     'Invalid authority signature': 'invalid_authority_signature',
-    'Value not conserved': 'value_not_conserved',
-    'Invalid opening': 'invalid_opening',
-    'A redemption burns whole published notes': 'redemption_not_whole',
     'Unsupported admission envelope': 'invalid_envelope',
-    'Missing recovery co-authorization': 'recovery_unauthorized',
-    'Recovery scope mismatch': 'recovery_unauthorized',
-    'Invalid recovery co-authorization': 'recovery_unauthorized',
-    'A recovery moves public notes to its own holder': 'recovery_refused',
   };
   return Object.hasOwn(codes, error?.message) ? codes[error.message] : 'admission_rejected';
 }
 
 // snapshot: /<tenant>/notes/records/<asset>; issuances: /<tenant>/notes/issuances/<asset>
 // (pending only); authorityKeys: the tenant manifest's governance.authority_keys (hex).
-// committed: the asset record's committed flag (/<tenant>/notes/asset/<asset>).
-// reconcileKey: the tenant RA's key (server.js tenantReconcileKey); none: no recovery.
-function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, authorityKeys, beacons, committed = false, reconcileKey = null, now = Math.floor(Date.now() / 1000) }, ctx) {
+function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, authorityKeys, beacons }, ctx) {
   if (!ASSET_ID.test(String(asset_id))) fail('Invalid asset');
   const records = JSON.parse(snapshot.records);
   const period = records.period;
@@ -227,115 +204,72 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
   const authorities = (authorityKeys || []).filter(k => pq.PUB_HEX.test(String(k).toLowerCase())).map(k => pq.publicKeyFromHex(String(k).toLowerCase()));
   const byAuthority = (message, sig) => authorities.some(k => pq.verify(k, message, sig));
   const applied = [];
-  const openings = [];
   const transfers = [];
-  let pays = 0;
-  const published = new Set(notes.keys());
   let newEnrollments = 0;
 
   for (const [submissionIndex, envelope] of envelopes.entries()) {
     try {
       const { op, data } = envelope || {};
-      if (!['pay', 'mint', 'recover'].includes(op) || data?.scoping_id !== asset_id) fail('Unsupported admission envelope');
+      if (!['pay', 'mint'].includes(op) || data?.scoping_id !== asset_id) fail('Unsupported admission envelope');
       if (!hex32(data.submission_nonce) || !hex32(data.beacon_block_hash) || beacons[String(data.beacon_block_height)] !== data.beacon_block_hash) fail('Invalid nonce or stale ledger beacon');
       const outputs = data.outputs;
       const inputs = op === 'mint' ? [] : data.inputs;
-      if (!Array.isArray(outputs) || outputs.length > MAX_NOTES || !Array.isArray(inputs) || inputs.length > (op === 'recover' ? MAX_RECOVER_INPUTS : zk.MAX_INPUTS)) fail('Unsupported admission envelope');
-      if (op === 'recover' && data.burn !== undefined) fail('Unsupported admission envelope');
+      if (!Array.isArray(outputs) || !outputs.length || outputs.length > zk.MAX_OUTPUTS || !Array.isArray(inputs) || inputs.length > zk.MAX_INPUTS) fail('Unsupported admission envelope');
+      if (op === 'pay' && !inputs.length) fail('Unsupported admission envelope');
+      if (typeof data.proof !== 'string' || !data.proof) fail('Invalid transfer proof');
       const issuanceID = op === 'mint' ? data.issuance_id : data.burn;
       const ids = outputs.map((_, i) => noteID(data.beacon_block_hash, data.submission_nonce, i));
-      const inputIDs = op === 'recover' ? inputs : inputs.map(i => i?.note_id);
+      const inputIDs = inputs.map(i => i?.note_id);
       if (inputIDs.some(id => !hex32(id)) || new Set(inputIDs).size !== inputIDs.length) fail('Unsupported admission envelope');
 
       // Already published: every input gone, every output in place.
-      if (ids.length && ids.every(id => notes.has(id)) && inputIDs.every(id => !notes.has(id)) && (!issuanceID || !pending.has(issuanceID))) continue;
+      if (ids.every(id => notes.has(id)) && inputIDs.every(id => !notes.has(id)) && (!issuanceID || !pending.has(issuanceID))) continue;
 
-      let outTotal = 0;
       const placed = outputs.map((o, i) => {
-        if (!amountOK(o?.amount) || !canonicalBase64(o.kem_ct, KEM_CT_BYTES) || !hex32(o.owner_hash) || !hex32(o.tag)) fail('Invalid note');
-        if (committed && (!hex32(o.blind) || !canonicalBase64(o.amount_ct, 8) || amountCommitment(asset_id, o.amount, o.blind) !== o.commitment)) fail('Invalid opening');
+        if (!hex32(o?.commitment) || !canonicalBase64(o.amount_ct, 8) || !canonicalBase64(o.kem_ct, KEM_CT_BYTES) || !hex32(o.owner_hash) || !hex32(o.tag)) fail('Invalid note');
         const holder = checkAddress(o.address, tenant, ctx);
         if (noteOwner(o.address.spend_point, o.tag) !== o.owner_hash) fail('Invalid note');
-        outTotal += o.amount;
-        if (outTotal > MAX_SUPPLY) fail('Value not conserved');
-        const payload = committed ? { commitment: o.commitment, amount_ct: o.amount_ct, kem_ct: o.kem_ct } : { amount: o.amount, kem_ct: o.kem_ct };
-        return { id: ids[i], holder, opening: committed ? { submission_id: ids[i], amount: o.amount, blind: o.blind } : null, note: { submission_id: ids[i], payload, owner_hash: o.owner_hash } };
+        return { id: ids[i], holder, note: { submission_id: ids[i], payload: { commitment: o.commitment, amount_ct: o.amount_ct, kem_ct: o.kem_ct }, owner_hash: o.owner_hash } };
       });
-      const fields = { tenant, asset_id, nonce: data.submission_nonce, beacon_block_hash: data.beacon_block_hash, issuance_id: issuanceID, input_ids: inputIDs, outputs, committed };
-      const message = notesMessage(op, fields);
+      const fields = { tenant, asset_id, nonce: data.submission_nonce, beacon_block_hash: data.beacon_block_hash, issuance_id: issuanceID, input_ids: inputIDs, outputs };
+      if (transfers.length >= MAX_RELEASE_TRANSFERS) fail('Too many transfers for one release');
 
-      let inTotal = 0;
       const removed = [];
-      const inputOpenings = [];
-      if (op === 'pay') {
-        if (!inputs.length || typeof data.proof !== 'string') fail('Unsupported admission envelope');
-        if (++pays > MAX_RELEASE_PAYS) fail('Too many payments for one release');
-        const owners = [];
-        for (const input of inputs) {
-          const note = notes.get(input.note_id);
-          if (!note) fail('Note is not unspent');
-          if (!hex32(input.tag)) fail('Does not own the note');
-          const holder = checkAddress(input.address, tenant, ctx);
-          if (noteOwner(input.address.spend_point, input.tag) !== note.owner_hash) fail('Does not own the note');
-          owners.push(note.owner_hash);
-          const h = holderHash(ctx.keys, tenant, asset_id, holder, input.note_id);
-          if (!holders.has(h)) fail('Does not own the note');
-          if (committed) {
-            if (!amountOK(input.amount) || !hex32(input.blind) || amountCommitment(asset_id, input.amount, input.blind) !== note.payload.commitment) fail('Invalid opening');
-            inputOpenings.push({ submission_id: input.note_id, amount: input.amount, blind: input.blind });
-            inTotal += input.amount;
-          } else inTotal += note.payload.amount;
-          removed.push([input.note_id, h]);
-        }
-        if (!zk.verifySpend(Buffer.from(data.proof, 'base64'), owners, payMessage(fields))) fail('Invalid spend proof');
-      }
-      let recovery = null;
-      if (op === 'recover') {
-        if (committed || !inputs.length || !outputs.length) fail('A recovery moves public notes to its own holder');
-        const approved = require('./recoveryAuthorizations.cjs').verifyNotesRecoveryApproval(tenant, { scoping_id: asset_id, inputs: inputIDs,
-          submission_nonce: data.submission_nonce, beacon_block_hash: data.beacon_block_hash, outputs_hash: outputsHash(outputs) }, data.recovery_authorization, ctx.publicKey, reconcileKey, now);
-        recovery = approved.recovery;
-        if (placed.some(p => p.holder !== approved.identity_hash)) fail('A recovery moves public notes to its own holder');
-        for (const id of inputIDs) {
-          const note = notes.get(id);
-          if (!note) fail('Note is not unspent');
-          const h = holderHash(ctx.keys, tenant, asset_id, approved.identity_hash, id);
-          if (!holders.has(h)) fail('Does not own the note');
-          inTotal += note.payload.amount;
-          removed.push([id, h]);
-        }
+      const spent = [];
+      for (const input of inputs) {
+        const note = notes.get(input.note_id);
+        if (!note) fail('Note is not unspent');
+        if (!hex32(input.tag)) fail('Does not own the note');
+        const holder = checkAddress(input.address, tenant, ctx);
+        if (noteOwner(input.address.spend_point, input.tag) !== note.owner_hash) fail('Does not own the note');
+        const h = holderHash(ctx.keys, tenant, asset_id, holder, input.note_id);
+        if (!holders.has(h)) fail('Does not own the note');
+        spent.push({ owner: note.owner_hash, value: note.payload.commitment });
+        removed.push([input.note_id, h]);
       }
 
-      let delta = 0;
+      let mint = 0, burn = 0;
       if (issuanceID !== undefined) {
         const is = pending.get(issuanceID);
         if (!hex32(issuanceID) || !is || applied.includes(issuanceID)) fail('Issuance is not pending');
         if ((op === 'mint') !== (is.delta > 0)) fail('Issuance is not pending');
-        if (!byAuthority(message, data.authority_sig)) fail('Invalid authority signature');
-        if (op === 'mint' && is.mint_outputs !== outputsHash(outputs, committed)) fail('Issuance is not pending');
-        delta = is.delta;
+        if (!byAuthority(notesMessage(op, fields), data.authority_sig)) fail('Invalid authority signature');
+        if (op === 'mint' && is.mint_outputs !== outputsHash(outputs)) fail('Issuance is not pending');
+        if (op === 'mint') mint = is.delta; else burn = -is.delta;
       } else if (op === 'mint') fail('Issuance is not pending');
-      if (outTotal !== inTotal + delta) fail('Value not conserved');
-      if (op === 'mint' && !outputs.length) fail('Value not conserved');
-      if (committed && issuanceID !== undefined) {
-        // The ledger checks a mint's and a redemption's opened amounts: a
-        // redemption burns notes already on the ledger, whole.
-        if (op === 'pay' && (outputs.length || inputIDs.some(id => !published.has(id)))) fail('A redemption burns whole published notes');
-        openings.push(...(op === 'mint' ? placed.map(p => p.opening) : inputOpenings));
-      }
+      if (!zk.verifyTransfer(Buffer.from(data.proof, 'base64'), spent, outputs.map(o => o.commitment), mint, burn, transferMessage(op, fields))) fail('Invalid transfer proof');
 
       for (const [id, h] of removed) { notes.delete(id); holders.delete(h); }
       for (const p of placed) {
         if (notes.has(p.id)) fail('Unsupported admission envelope');
-        const h = holderHash(ctx.keys, tenant, asset_id, p.holder, p.id);
         notes.set(p.id, p.note);
-        holders.add(h);
+        holders.add(holderHash(ctx.keys, tenant, asset_id, p.holder, p.id));
         newEnrollments++;
       }
       if (issuanceID !== undefined) applied.push(issuanceID);
       transfers.push({ op, submission_nonce: data.submission_nonce, beacon_block_hash: data.beacon_block_hash,
-        ...(issuanceID !== undefined ? { issuance_id: issuanceID } : {}), ...(op !== 'mint' ? { inputs: inputIDs } : {}),
-        outputs: outputs.length, ...(op === 'pay' ? { proof: data.proof } : {}), ...(recovery ? { recovery } : {}) });
+        ...(issuanceID !== undefined ? { issuance_id: issuanceID } : {}), ...(op === 'pay' ? { inputs: inputIDs } : {}),
+        outputs: outputs.length, proof: data.proof });
     } catch (error) { error.submissionIndex = submissionIndex; throw error; }
   }
   if (notes.size !== holders.size) fail('Admission broke count-match');
@@ -346,7 +280,6 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
     new_enrollments: newEnrollments,
   };
   if (applied.length) release.applied = applied;
-  if (openings.length) release.openings = openings;
   if (transfers.length) release.transfers = transfers;
   return release;
 }
@@ -359,5 +292,5 @@ function signNotesRelease(release, privateKey) {
 
 module.exports = {
   RECEIVE_SCOPE, notesKeys, noteOwner, addressID, addressRequestMessage, issueAddress, checkAddress,
-  holderHash, outputsHash, payMessage, notesMessage, amountCommitment, amountKeys, maskAmount, noteID, buildNotesRelease, signNotesRelease, admissionFailureCode,
+  holderHash, outputsHash, transferMessage, notesMessage, amountKeys, maskAmount, noteID, buildNotesRelease, signNotesRelease, admissionFailureCode,
 };

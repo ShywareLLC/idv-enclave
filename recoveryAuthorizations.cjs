@@ -79,48 +79,10 @@ function verifyTwoListRecoveryApproval(core, op, data, approval, identityKey, re
     !pq.verify(reconcileKey,digest(CHAIN_CONTRACT,approval.chain_payload),approval.chain_reconciliation_signature)) throw Error('Invalid recovery co-authorization');
   return {payload:approval.chain_payload,identity_signature:approval.chain_identity_signature,reconciliation_signature:approval.chain_reconciliation_signature};
 }
-// Wire notes (notesPublication.cjs; core domain/state/shynotes "recover"): a
-// holder who lost the spend secret moves their notes to a new address. The
-// enclave's approval binds the receive identity, the inputs, the nonce, the
-// beacon and the outputs hash; the RA co-signs it only for inputs in that
-// identity's linkage. The chain-facing payload is the same transfer without
-// the tenant and the identity, in core RecoverPayload's field order.
-const NOTES_CONTRACT = 'shynotes-reconcile-v1';
-const NOTES_CHAIN_CONTRACT = 'shynotes-chain-recover-v1';
-const notesBinding = (tenant, data) => ({tenant,scoping_id:data.scoping_id,identity_hash:data.identity_hash,inputs:data.inputs,
-  submission_nonce:data.submission_nonce,beacon_block_hash:data.beacon_block_hash,outputs_hash:data.outputs_hash});
-const notesChainBinding = data => ({contract:NOTES_CHAIN_CONTRACT,scoping_id:data.scoping_id,submission_nonce:data.submission_nonce,
-  beacon_block_hash:data.beacon_block_hash,inputs:data.inputs,outputs_hash:data.outputs_hash});
-function createNotesRecoveryApproval(tenant, data, privateKey, now = Math.floor(Date.now()/1000)) {
-  const payload = Buffer.from(JSON.stringify({contract:NOTES_CONTRACT,...notesBinding(tenant, data),expires_at:now+180})).toString('base64');
-  const chainPayload = Buffer.from(JSON.stringify(notesChainBinding(data))).toString('base64');
-  return {payload,identity_signature:crypto.sign(null,digest(NOTES_CONTRACT+'-identity',payload),privateKey).toString('base64'),
-    chain_payload:chainPayload,chain_identity_signature:crypto.sign(null,digest(NOTES_CHAIN_CONTRACT+'-identity',chainPayload),privateKey).toString('base64')};
-}
-// data: {scoping_id, inputs, submission_nonce, beacon_block_hash, outputs_hash}.
-// Returns {identity_hash, recovery} (recovery: the chain transfer's approval).
-function verifyNotesRecoveryApproval(tenant, data, approval, identityKey, reconcileKey, now = Math.floor(Date.now()/1000)) {
-  if (!approval || !reconcileKey || typeof approval.payload !== 'string' || approval.payload.length > 16384 ||
-    typeof approval.chain_payload !== 'string' || approval.chain_payload.length > 16384) throw Error('Missing recovery co-authorization');
-  let message, chain;
-  try { message=JSON.parse(Buffer.from(approval.payload,'base64').toString('utf8')); chain=JSON.parse(Buffer.from(approval.chain_payload,'base64').toString('utf8')); }
-  catch { throw Error('Recovery scope mismatch'); }
-  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-  const want = notesBinding(tenant, {...data, identity_hash: message?.identity_hash});
-  if (message?.contract !== NOTES_CONTRACT || !/^[0-9a-f]{64}$/.test(String(message.identity_hash)) || !Number.isSafeInteger(message.expires_at) ||
-    message.expires_at < now || message.expires_at > now+180 || Object.keys(want).some(f=>!same(message[f], want[f]))) throw Error('Recovery scope mismatch');
-  if (!same(chain, notesChainBinding(data))) throw Error('Recovery scope mismatch');
-  if(!pq.verify(identityKey,digest(NOTES_CONTRACT+'-identity',approval.payload),approval.identity_signature) ||
-    !pq.verify(reconcileKey,digest(NOTES_CONTRACT,approval.payload),approval.reconciliation_signature) ||
-    !pq.verify(identityKey,digest(NOTES_CHAIN_CONTRACT+'-identity',approval.chain_payload),approval.chain_identity_signature) ||
-    !pq.verify(reconcileKey,digest(NOTES_CHAIN_CONTRACT,approval.chain_payload),approval.chain_reconciliation_signature)) throw Error('Invalid recovery co-authorization');
-  return {identity_hash:message.identity_hash,
-    recovery:{payload:approval.chain_payload,identity_signature:approval.chain_identity_signature,reconciliation_signature:approval.chain_reconciliation_signature}};
-}
 function approvedBiometricDecision(decision) {
   const live=decision.liveness || decision.liveness_checks;
   const face=decision.face_match || decision.face_matches;
   const approved=entry=>Array.isArray(entry)?entry.length>0 && entry.every(x=>x.status==='Approved'):entry && entry.status==='Approved';
   return decision.status==='Approved' && approved(live) && approved(face);
 }
-module.exports={createRecoveryApproval,verifyRecoveryApproval,createTwoListRecoveryApproval,verifyTwoListRecoveryApproval,createNotesRecoveryApproval,verifyNotesRecoveryApproval,approvedBiometricDecision};
+module.exports={createRecoveryApproval,verifyRecoveryApproval,createTwoListRecoveryApproval,verifyTwoListRecoveryApproval,approvedBiometricDecision};
