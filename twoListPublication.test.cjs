@@ -204,3 +204,35 @@ test('recovery: a new key replaces or withdraws a lost key\'s entry only with th
   assert.equal(withdrawn.submissions.length, 1);
   assert.equal(admissionFailureCode(new Error('Invalid recovery co-authorization')), 'recovery_unauthorized');
 });
+
+test('the eligibility authority: a rescinded pair leaves, a restricted participant is not admitted', () => {
+  const alice = participant('alice');
+  const bob = participant('bob');
+  const owners = new Map();
+  const first = buildTwoListRelease({ core: 'store', tenant: 'keybox', snapshot: snapshotOf(), submissions: [alice.envelope('submit', { c: 'a' }), bob.envelope('submit', { c: 'b' })],
+    authorityPublicKey: enclave.publicKey, beacons, onAdmit: (id, owner) => owners.set(id, new Set([owner])) });
+  assert.deepEqual([...owners.keys()].sort(), [alice.identity, bob.identity].sort(), 'the gate learns each admitted owner');
+  const listed = snapshotOf(first.submissions, first.participants);
+  const actions = [{ action_id: 'r1', action_type: 'rescind', identity_hash: alice.identity }];
+  const eligibility = (extra = {}) => ({ actions, ownersOf: (id) => owners.get(id) || new Set(), ...extra });
+
+  const carol = participant('carol');
+  const next = buildTwoListRelease({ core: 'store', tenant: 'keybox', snapshot: listed, submissions: [carol.envelope('submit', { c: 'c' })], authorityPublicKey: enclave.publicKey, beacons, eligibility: eligibility() });
+  assert.deepEqual(next.participants.map((p) => p.identity_hash).sort(), [bob.identity, carol.identity].sort());
+  assert.ok(!next.submissions.some((s) => s.owner_hash === alice.owner), 'her own entry left with her');
+  assert.equal(next.new_enrollments, 1);
+
+  assert.throws(() => buildTwoListRelease({ core: 'store', tenant: 'keybox', snapshot: listed, submissions: [alice.envelope('replace', { c: 'x' }, { old_submission_id: first.submissions.find((s) => s.owner_hash === alice.owner).submission_id })],
+    authorityPublicKey: enclave.publicKey, beacons, eligibility: eligibility() }), /Restricted participant/);
+
+  // A paused scope takes only the removal.
+  const paused = JSON.parse(listed.records);
+  paused.period.status = 'paused';
+  const pausedSnap = { records: JSON.stringify(paused), records_root: recordsRoot('shystore', 'vault', JSON.stringify(paused)) };
+  const removal = buildTwoListRelease({ core: 'store', tenant: 'keybox', snapshot: pausedSnap, submissions: [], authorityPublicKey: enclave.publicKey, beacons, eligibility: eligibility({ removalOnly: true }) });
+  assert.equal(removal.submissions.length, 1);
+  assert.equal(removal.new_enrollments, 0);
+  assert.throws(() => buildTwoListRelease({ core: 'store', tenant: 'keybox', snapshot: pausedSnap, submissions: [carol.envelope('submit', { c: 'c' })], authorityPublicKey: enclave.publicKey, beacons, eligibility: eligibility() }), /not open/);
+  assert.throws(() => buildTwoListRelease({ core: 'store', tenant: 'keybox', snapshot: pausedSnap, submissions: [], authorityPublicKey: enclave.publicKey, beacons, eligibility: { actions: [], ownersOf: () => new Set(), removalOnly: true } }), /Nothing to remove/);
+  assert.throws(() => buildTwoListRelease({ core: 'store', tenant: 'keybox', snapshot: listed, submissions: [carol.envelope('submit', { c: 'c' })], authorityPublicKey: enclave.publicKey, beacons, eligibility: { actions, ownersOf: () => new Set() } }), /entry not found/);
+});

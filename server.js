@@ -1068,6 +1068,35 @@ async function ledgerBeacons(rpc) {
   return Object.fromEntries((chain?.result?.block_metas || []).map(m => [String(m.header.height), String(m.block_id.hash).toLowerCase()]));
 }
 
+// Each admitted entry's owner hash, by scope and participant, as voting keeps
+// its device records (authorized_vote_devices): the gate's only way to find a
+// rescinded participant's entry. Erased with the scope (twoListOwnersRetention).
+db.exec("CREATE TABLE IF NOT EXISTS two_list_owners(ledger TEXT NOT NULL,scope TEXT NOT NULL,identity_hash TEXT NOT NULL,owner_hash TEXT NOT NULL,PRIMARY KEY(ledger,scope,identity_hash,owner_hash))");
+const ownersOf = (ledger, scope) => (identityHash) => new Set(db.prepare("SELECT owner_hash FROM two_list_owners WHERE ledger=? AND scope=? AND identity_hash=?").all(ledger, scope, identityHash).map((r) => r.owner_hash));
+const recordOwner = (ledger, scope) => (identityHash, owner) => db.prepare("INSERT OR IGNORE INTO two_list_owners(ledger,scope,identity_hash,owner_hash) VALUES (?,?,?,?)").run(ledger, scope, identityHash, owner);
+
+// A deleted scope's owner records go with it: the ledger's /deleted/<scope>
+// answers once the scope is deleted (nothing is erased at a pause).
+async function sweepTwoListOwners() {
+  const scopes = db.prepare("SELECT DISTINCT ledger, scope FROM two_list_owners").all();
+  let cleared = 0;
+  for (const { ledger, scope } of scopes) {
+    const rpc = TWO_LIST_LEDGERS[ledger];
+    const [tenant, core, id] = scope.split("/");
+    if (!rpc || !id) continue;
+    try { await ledgerQuery(rpc, `/${tenant}/${core}/deleted/${id}`); } catch { continue; } // not deleted, or unreachable
+    db.prepare("DELETE FROM two_list_owners WHERE ledger=? AND scope=?").run(ledger, scope);
+    cleared++;
+  }
+  if (cleared) console.log(`two-list retention: erased owner records for ${cleared} deleted scope(s)`);
+}
+if (require.main === module) setInterval(() => sweepTwoListOwners().catch((e) => console.error("two-list retention error:", e.message)), 10 * 60 * 1000).unref();
+
+// The shared eligibility authority's records for a two-list scope, from the ledger.
+async function scopeAuthorityActions(rpc, tenant, core, scopingId) {
+  try { return await ledgerQuery(rpc, `/${tenant}/${core}/authority-actions/${scopingId}`); } catch (e) { if (e.notFound) return []; throw e; }
+}
+
 async function admitTwoList(req, res) {
   const { ledger, tenant, core, scoping_id, submissions } = req.body || {};
   const rpc = TWO_LIST_LEDGERS[ledger];
@@ -1078,9 +1107,11 @@ async function admitTwoList(req, res) {
   if (!rpc || !TENANT_ID.test(String(tenant)) || !DOMAINS[core] || typeof scoping_id !== "string" || !scoping_id || !Array.isArray(submissions)) return res.status(400).json({ error: "Invalid admission request" });
   try {
     const recovering = submissions.some((e) => e?.data?.recovery_authorization !== undefined);
-    const [snapshot, beacons, manifest] = await Promise.all([ledgerQuery(rpc, `/${tenant}/${core}/records/${scoping_id}`), ledgerBeacons(rpc),
-      recovering ? tenantManifest(ledger, tenant) : null]);
-    const release = buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPublicKey: PUBLIC_KEY_OBJ, beacons, reconcileKey: recovering ? tenantReconcileKey(manifest) : null });
+    const scope = `${tenant}/${core}/${scoping_id}`;
+    const [snapshot, beacons, manifest, actions] = await Promise.all([ledgerQuery(rpc, `/${tenant}/${core}/records/${scoping_id}`), ledgerBeacons(rpc),
+      recovering ? tenantManifest(ledger, tenant) : null, scopeAuthorityActions(rpc, tenant, core, scoping_id)]);
+    const release = buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPublicKey: PUBLIC_KEY_OBJ, beacons, reconcileKey: recovering ? tenantReconcileKey(manifest) : null,
+      eligibility: { actions, ownersOf: ownersOf(ledger, scope) }, onAdmit: recordOwner(ledger, scope) });
     if (release.scoping_id !== scoping_id) return res.status(403).json({ error: "Scope mismatch" });
     return res.json(signTwoListRelease(core, release, PRIVATE_KEY_OBJ));
   } catch (error) {
@@ -1092,6 +1123,105 @@ async function admitTwoList(req, res) {
     return res.status(error.notFound ? 404 : 503).json({ error: "Publication admission unavailable" });
   }
 }
+
+// -- The eligibility authority on a shared ledger's tenants ------------------
+// Every core takes the tenant's delete-only authority (core
+// protocol/eligibility): its manifest's governance.eligibility_authority key
+// asks, this enclave co-signs with the participant's identity hash for the
+// scope "<tenant>/<core>/<scope>". Named by document (Didit tenants) or by
+// account subject (sign-in tenants). Store only for now: chat and cam entries
+// carry per-entry identity hashes no naming reaches, and a tenant poll's gate
+// doesn't yet read the ledger's actions (a restricted voter's ballot would
+// stall its releases).
+function tenantEligibilityKey(manifest) {
+  const hex = String(manifest?.governance?.eligibility_authority?.public_key_hex || "").toLowerCase();
+  if (!pqKey.PUB_HEX.test(hex)) return null;
+  if ((manifest?.governance?.authority_keys || []).some((k) => String(k).toLowerCase() === hex)) return null;
+  if (String(manifest?.deployment?.reconcile_authority?.public_key_hex || "").toLowerCase() === hex) return null;
+  const key = eligibility.authorityKey(hex);
+  return pqKey.sameKey(key, PUBLIC_KEY_OBJ) || pqKey.sameKey(key, POLL_KEY.publicKey) ? null : key;
+}
+
+// POST /eligibility/tenant/action {ledger, tenant, core, scoping_id, action_type,
+// action_nonce, reason, target_commitment, referenced_action_id?, authority_sig,
+// naming?, salt?}: the co-signed tx 15 for the authority to submit to
+// /v1/<tenant>/<core>/tx.
+app.post("/eligibility/tenant/action", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const body = req.body || {};
+  const { ledger, tenant, core, scoping_id: scopingId } = body;
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  if (!rpc || !TENANT_ID.test(String(tenant || "")) || core !== "store" || typeof scopingId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(scopingId)) {
+    return res.status(400).json({ error: "Invalid eligibility request" });
+  }
+  let manifest;
+  try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
+  if (manifest === null) return res.status(404).json({ error: "Unknown tenant" });
+  const key = tenantEligibilityKey(manifest);
+  if (!key) return res.status(501).json({ error: "This tenant delegates no eligibility authority" });
+  const scope = `${tenant}/${core}/${scopingId}`;
+  let verified;
+  try { verified = eligibility.verifyRequest(body, scope, key); } catch (error) { return res.status(403).json({ error: error.message }); }
+  try {
+    const actions = await scopeAuthorityActions(rpc, tenant, core, scopingId);
+    let identityHash;
+    if (body.action_type === "restore") {
+      const referenced = actions.find((a) => a.action_id === body.referenced_action_id);
+      const active = referenced && eligibility.activeActions(actions).get(referenced.identity_hash);
+      if (!active || active.action_id !== referenced.action_id || referenced.target_commitment !== body.target_commitment) return res.status(409).json({ error: "A restore must reference the participant's active action" });
+      identityHash = referenced.identity_hash;
+    } else {
+      const naming = String(body.naming || "");
+      const salt = /^[0-9a-f]{64}$/.test(String(body.salt || "")) ? Buffer.from(body.salt, "hex") : null;
+      if (!salt || !naming || naming.length > 256 || eligibility.targetCommitment(naming, salt) !== body.target_commitment) return res.status(403).json({ error: "The naming does not open the target commitment" });
+      const provider = manifest?.identity?.provider;
+      const hashes = require("./identityHash.cjs");
+      if (provider === "didit" && naming.startsWith("document:")) {
+        identityHash = hashes.identityHashOf(naming.slice("document:".length), scope);
+      } else if (provider === "none" && naming.startsWith("account:")) {
+        const oidc = oidcEnrollment.oidcOf(manifest);
+        if (!oidc) return res.status(403).json({ error: "This tenant names no sign-in (auth.oidc)" });
+        identityHash = hashes.accountIdentityHashOf(oidc.issuer, naming.slice("account:".length), scope);
+      } else {
+        return res.status(400).json({ error: "Name the participant by document (Didit tenants) or by account (sign-in tenants)" });
+      }
+    }
+    const transaction = eligibility.buildActionTx({ ...body, poll_id: scopingId }, identityHash, verified.request, PRIVATE_KEY_OBJ);
+    try {
+      await auditChain.append(`eligibility-actions/${new Date().toISOString()}-${verified.id}.json`, JSON.stringify({ scope, action_id: verified.id, action_type: body.action_type, timestamp: new Date().toISOString() }));
+    } catch (err) { console.error("eligibility audit log error:", err.message); }
+    return res.json(transaction);
+  } catch {
+    return res.status(503).json({ error: "Eligibility authority unavailable" });
+  }
+});
+
+// POST /eligibility/tenant/flush {ledger, tenant, core: "store", scoping_id,
+// issued_at, authority_sig}: a release that only removes the scope's rescinded
+// participants with their entries (the only release a paused scope takes).
+app.post("/eligibility/tenant/flush", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const { ledger, tenant, core, scoping_id: scopingId, issued_at: issuedAt, authority_sig: sig } = req.body || {};
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  const now = Math.floor(Date.now() / 1000);
+  if (!rpc || !TENANT_ID.test(String(tenant || "")) || core !== "store" || typeof scopingId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(scopingId) ||
+    !Number.isSafeInteger(issuedAt) || Math.abs(now - issuedAt) > 300) return res.status(400).json({ error: "Invalid flush request" });
+  let manifest;
+  try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
+  const key = manifest && tenantEligibilityKey(manifest);
+  const scope = `${tenant}/${core}/${scopingId}`;
+  if (!key || !pqKey.verify(key, eligibility.flushMessage(scope, issuedAt), sig)) return res.status(403).json({ error: "Invalid eligibility authority signature" });
+  const { buildTwoListRelease, signTwoListRelease } = require("./twoListPublication.cjs");
+  try {
+    const [snapshot, beacons, actions] = await Promise.all([ledgerQuery(rpc, `/${tenant}/${core}/records/${scopingId}`), ledgerBeacons(rpc), scopeAuthorityActions(rpc, tenant, core, scopingId)]);
+    const release = buildTwoListRelease({ core, tenant, snapshot, submissions: [], authorityPublicKey: PUBLIC_KEY_OBJ, beacons,
+      eligibility: { actions, ownersOf: ownersOf(ledger, scope), removalOnly: true } });
+    return res.json(signTwoListRelease(core, release, PRIVATE_KEY_OBJ));
+  } catch (error) {
+    if (error.message === "Nothing to remove") return res.status(409).json({ error: "Nothing to remove" });
+    return res.status(error.notFound ? 404 : 503).json({ error: "Eligibility flush unavailable" });
+  }
+});
 
 // -- Wire notes (notesPublication.cjs; core domain/state/shynotes) ----------
 // The holder seal and holder-hash keys come from the root seed, so addresses

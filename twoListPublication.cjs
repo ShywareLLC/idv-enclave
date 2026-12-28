@@ -68,26 +68,37 @@ function admissionFailureCode(error) {
     'Missing recovery co-authorization': 'recovery_unauthorized',
     'Recovery scope mismatch': 'recovery_unauthorized',
     'Invalid recovery co-authorization': 'recovery_unauthorized',
+    'Restricted participant': 'participant_restricted',
   };
   return Object.hasOwn(codes, error?.message) ? codes[error.message] : 'admission_rejected';
 }
 
 // snapshot: {records, records_root} from the core's /records/<scope> query.
 // submissions: [{op: 'submit'|'replace'|'withdraw', data: {...}}].
-function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPublicKey, beacons, reconcileKey = null, now = Math.floor(Date.now() / 1000) }) {
+// eligibility (optional, the shared eligibility authority's records on the
+// ledger): {actions, ownersOf(identityHash) -> Set of that participant's owner
+// hashes (recorded at admission, as voting's device records), removalOnly}. A
+// rescinded participant still listed leaves with their entry; a restricted one
+// is not admitted. removalOnly builds a release with no submissions, the only
+// kind a paused scope takes. onAdmit(identityHash, ownerHash) learns each
+// admitted entry's owner.
+function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPublicKey, beacons, reconcileKey = null, now = Math.floor(Date.now() / 1000), eligibility = null, onAdmit = null }) {
   const spec = DOMAINS[core] || fail('Unsupported core');
   const records = JSON.parse(snapshot.records);
   const period = records.period;
-  if (records.contract !== spec.domain + '-records-v1' || !period?.period_id || period.status !== 'open') fail('Scope is not open');
+  const removalOnly = eligibility?.removalOnly === true;
+  if (records.contract !== spec.domain + '-records-v1' || !period?.period_id || !(period.status === 'open' || (removalOnly && period.status === 'paused'))) fail('Scope is not open');
   const scopingID = period.period_id;
   if (recordsRoot(spec.domain, scopingID, snapshot.records) !== snapshot.records_root) fail('Snapshot commitment mismatch');
-  if (!Array.isArray(submissions) || !submissions.length || submissions.length > MAX_CHANGES) fail('Invalid admission batch');
+  if (!Array.isArray(submissions) || (removalOnly ? submissions.length : !submissions.length) || submissions.length > MAX_CHANGES) fail('Invalid admission batch');
+  const active = require('./eligibility.cjs').activeActions(eligibility?.actions || []);
   const scope = `${tenant}/${core}/${scopingID}`;
   const entries = new Map(records.submissions.map(s => [s.submission_id, { ...s }]));
   const participants = new Map(records.participants.map(p => [p.identity_hash, { ...p }]));
   if (entries.size !== records.submissions.length || participants.size !== records.participants.length || entries.size !== participants.size) fail('Invalid two-list snapshot');
   let newEnrollments = 0;
   const changes = [];
+  const admitted = [];
   // The chain re-checks each change against the device's own signature.
   const proof = (op, data, id, payloadJSON, recovery) => changes.push({ op, ...(op !== 'withdraw' ? { submission_id: id } : {}),
     ...(op !== 'submit' ? { old_submission_id: data.old_submission_id } : {}), device_pub_key: data.device_pub_key, submission_nonce: data.submission_nonce,
@@ -113,6 +124,7 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
       const enrolled = (suffix) => pq.verify(authorityPublicKey, crypto.createHash('sha256').update(data.device_pub_key + scope + data.identity_hash + suffix).digest(), data.idv_attestation_sig);
       if (!((spec.entry && enrolled(':entry:' + id)) || (spec.entry !== 'required' && enrolled('')))) fail('Invalid enrollment authority signature');
       const owner = ownerHash(data.device_pub_key, scope);
+      if (active.has(data.identity_hash)) fail('Restricted participant');
       if (op === 'submit') {
         const existing = entries.get(id);
         if (existing && participants.has(data.identity_hash) && existing.owner_hash === owner && JSON.stringify(existing.payload) === JSON.stringify(payload)) continue; // already published
@@ -121,6 +133,7 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
         participants.set(data.identity_hash, { identity_hash: data.identity_hash });
         newEnrollments++;
         proof(op, data, id, payloadJSON);
+        admitted.push([data.identity_hash, owner]);
         continue;
       }
       const old = entries.get(data.old_submission_id);
@@ -137,9 +150,24 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
       if (entries.has(id)) fail('Replacement already exists');
       entries.set(id, { submission_id: id, payload, owner_hash: owner });
       proof(op, data, id, payloadJSON, chainRecovery);
+      admitted.push([data.identity_hash, owner]);
     } catch (error) { error.submissionIndex = submissionIndex; throw error; }
   }
+  // Each rescinded participant still listed leaves with their own entry
+  // (the chain takes one unproven removal per rescind).
+  let removed = 0;
+  for (const [identityHash, action] of active) {
+    if (action.action_type !== 'rescind' || !participants.has(identityHash)) continue;
+    const mine = eligibility.ownersOf(identityHash);
+    const entry = [...entries.values()].find((e) => mine.has(e.owner_hash));
+    if (!entry) fail('Rescinded participant\'s entry not found');
+    entries.delete(entry.submission_id);
+    participants.delete(identityHash);
+    removed++;
+  }
+  if (removalOnly && !removed) fail('Nothing to remove');
   if (entries.size !== participants.size) fail('Admission broke count-match');
+  if (onAdmit) for (const [identityHash, owner] of admitted) onAdmit(identityHash, owner);
   return {
     contract: spec.domain + '-separated-release-v1', scoping_id: scopingID, expected_records_root: snapshot.records_root,
     submissions: [...entries.values()].sort((a, b) => (a.submission_id < b.submission_id ? -1 : 1)),
