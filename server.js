@@ -522,7 +522,8 @@ app.post("/sign-poll-create", async (req, res) => {
   }
 
   try {
-    const message = `${poll_id}:${question}:${options.join(",")}:${voting_method}:${start_time}:${end_time}`;
+    // core pollrules.OperatorMessage (display name, ":sealed", ":zk").
+    const message = require("./pollCreateMessage.cjs").pollCreateMessage(req.body);
     // ML-DSA-65 over the message itself (core pollrules.VerifyOperatorSignature).
     const signature = crypto.sign(null, Buffer.from(message, "utf8"), POLL_KEY.privateKey);
     await logPollCreateRequest({ timestamp, caller, poll_id, question, outcome: "signed", httpStatus: 200 });
