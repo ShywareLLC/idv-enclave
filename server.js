@@ -1160,21 +1160,18 @@ async function admitMembership(req, res) {
   const rpc = shared ? TWO_LIST_LEDGERS[ledger] : null;
   if (!Array.isArray(submissions) || (shared ? (!rpc || !TENANT_ID.test(String(tenant)) || req.body.scoping_id !== "registry") : !RELAY_BASE_URL)) return res.status(400).json({ error: "Invalid admission request" });
   try {
-    let snapshot, beacons, reconcileKey, enrollmentScope;
+    let snapshot, beacons, enrollmentScope;
     if (shared) {
-      const manifest = await tenantManifest(ledger, tenant);
       [snapshot, beacons] = await Promise.all([ledgerQuery(rpc, `/${tenant}/voting/membership`), ledgerBeacons(rpc)]);
-      reconcileKey = tenantReconcileKey(manifest);
-      enrollmentScope = `${tenant}/membership/registry`;
+      enrollmentScope = (c) => `${tenant}/membership/${c}`;
     } else {
       const base = RELAY_BASE_URL.replace(/\/$/, "");
       const [s, b] = await Promise.all([fetch(base + "/membership", { signal: AbortSignal.timeout(10000) }), fetch(base + "/beacons", { signal: AbortSignal.timeout(10000) })]);
       if (!s.ok || !b.ok) return res.status(503).json({ error: "Ledger snapshot unavailable" });
       [snapshot, beacons] = [await s.json(), await b.json()];
-      reconcileKey = reconciliationPublicKey;
-      enrollmentScope = "~membership";
+      enrollmentScope = (c) => `~membership:${c}`;
     }
-    const release = M.buildMembershipRelease({ snapshot, submissions, authorityPublicKey: PUBLIC_KEY_OBJ, authorityPrivateKey: PRIVATE_KEY_OBJ, reconcileKey, beacons, enrollmentScope });
+    const release = M.buildMembershipRelease({ snapshot, submissions, authorityPublicKey: PUBLIC_KEY_OBJ, beacons, enrollmentScope });
     return res.json(M.signMembershipRelease(release, PRIVATE_KEY_OBJ));
   } catch (error) {
     if (Number.isInteger(error.submissionIndex)) {
