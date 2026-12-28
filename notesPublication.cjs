@@ -6,24 +6,32 @@
 //
 // Payer initiated. The payee holds one reusable receive address, issued here
 // from an enrollment for "<tenant>/notes/receive":
-//   {tenant, kem_pub (ML-KEM-768), spend_pub (ML-DSA-65), holder, sig}
+//   {tenant, kem_pub (ML-KEM-768), spend_pub (ML-DSA-65 device key),
+//    spend_point, holder, sig}
+// spend_point = Poseidon2(s || 3) for the device's spend secret s (never sent);
 // holder is the payee's identity_hash sealed to this enclave (AES-256-GCM), so
 // payers and relays carry it without reading it; sig is the enclave's.
 // The payer encapsulates to kem_pub, derives tag = sha256("shynotes-tag-v1\0"
-// || shared secret), and writes owner_hash = noteOwner(spend_pub, tag) and the
-// ciphertext into the note; the payee finds its notes by trial decapsulation.
-// The payer knows the tag but not the spend key, so cannot spend what it paid.
+// || shared secret), and writes owner_hash = Poseidon2(spend_point || tag) and
+// the ciphertext into the note; the payee finds its notes by trial
+// decapsulation. The payer knows the point and the tag but not s, so cannot
+// spend what it paid.
 //
 // Two envelopes, each against one asset's records (scoping_id = asset id;
 // submission_nonce and beacon_block_hash/height as every two-list envelope):
-//   pay   inputs [{note_id, tag, address}] each signed by its address's spend
-//         key, outputs [{amount, kem_ct, owner_hash, tag, address}] summing to
-//         the inputs, less a burn when `burn` names a pending issuance (then
-//         the tenant authority co-signs: a burn is a redemption it settles).
+//   pay   inputs [{note_id, tag, address}] (1 to 8), one zero-knowledge spend
+//         proof that the holder knows s and the tag of every input (zkNotes,
+//         bound to payMessage), outputs [{amount, kem_ct, owner_hash, tag,
+//         address}] summing to the inputs, less a burn when `burn` names a
+//         pending issuance (then the tenant authority co-signs: a burn is a
+//         redemption it settles).
 //   mint  a pending issuance's delta placed into outputs, signed by a tenant
-//         authority key (the issuance on chain says how much; this says to whom).
-// The release names the issuances it applies (`applied`); the chain checks
-// conservation, that spent ids never return and that notes never change.
+//         authority key; the issuance on chain names the outputs' hash
+//         (mint_outputs), so this gate can't place it anywhere else.
+// The release names the issuances it applies (`applied`) and carries one
+// `transfers` entry per payment and mint; the chain verifies each payment's
+// proof and each mint's outputs itself, checks conservation, that spent ids
+// never return and that notes never change.
 //
 // Committed assets (the asset record's committed: true; core shynotes):
 // a note on the ledger is {commitment, amount_ct, kem_ct}, commitment =
@@ -39,6 +47,7 @@
 const crypto = require('node:crypto');
 const pq = require('./pqKey.cjs');
 const { recordsRoot } = require('./twoListPublication.cjs');
+const zk = require('./zkNotes.cjs');
 
 const DOMAIN = 'shynotes';
 const TX_RELEASE = 3;
@@ -47,6 +56,7 @@ const KEM_CT_BYTES = 1088;
 const MAX_SUPPLY = 2 ** 53 - 1;
 const MAX_NOTES = 64;
 const ASSET_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const MAX_RELEASE_PAYS = 6; // core zkmembership.MaxReleaseProofs: ~60 KB per proof
 const RECEIVE_SCOPE = tenant => `${tenant}/notes/receive`;
 
 const hex32 = v => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
@@ -66,18 +76,19 @@ function notesKeys(rootSeed) {
   return { seal: derive('shynotes-holder-seal-v1'), hash: derive('shynotes-holder-hash-v1') };
 }
 
-function noteOwner(spendPub, tag) {
-  return sha256('shynotes-owner-v1:' + spendPub + ':' + tag);
+// Poseidon2(spend point || tag), as the chain's spend proof sees it.
+function noteOwner(spendPoint, tag) {
+  return zk.noteOwner(spendPoint, tag);
 }
 
 function addressMessage(a) {
-  return Buffer.from(sha256(`shynotes-address-v1\0${a.tenant}\0${a.kem_pub}\0${a.spend_pub}\0${a.holder}`), 'hex');
+  return Buffer.from(sha256(`shynotes-address-v2\0${a.tenant}\0${a.kem_pub}\0${a.spend_pub}\0${a.spend_point}\0${a.holder}`), 'hex');
 }
 const addressID = a => addressMessage(a).toString('hex');
 
-// What the spend key signs to ask for an address with this receive key.
-function addressRequestMessage(tenant, kemPub) {
-  return `shynotes-address-request-v1:${tenant}:${kemPub}`;
+// What the device key signs to ask for an address with this receive key and spend point.
+function addressRequestMessage(tenant, kemPub, spendPoint) {
+  return `shynotes-address-request-v2:${tenant}:${kemPub}:${spendPoint}`;
 }
 
 function sealHolder(keys, tenant, identityHash) {
@@ -101,21 +112,23 @@ function openHolder(keys, tenant, holder) {
 
 // Issue a receive address from an enrollment for "<tenant>/notes/receive"
 // (this enclave's idv_attestation_sig over sha256(spend_pub || scope ||
-// identity_hash)) and the spend key's proof that it chose this receive key.
-function issueAddress({ tenant, kem_pub, spend_pub, identity_hash, idv_attestation_sig, proof }, { keys, publicKey, privateKey }) {
+// identity_hash)) and the device key's proof that it chose this receive key
+// and spend point.
+function issueAddress({ tenant, kem_pub, spend_pub, spend_point, identity_hash, idv_attestation_sig, proof }, { keys, publicKey, privateKey }) {
   if (typeof kem_pub !== 'string' || !/^[0-9a-f]+$/.test(kem_pub) || kem_pub.length !== KEM_PUB_BYTES * 2) fail('Invalid receive key');
+  if (!hex32(spend_point) || zk.noteOwner(spend_point, '00'.repeat(32)) === null) fail('Invalid spend point');
   if (!pq.PUB_HEX.test(spend_pub || '') || !hex32(identity_hash)) fail('Invalid enrollment identity or device key');
   const enrollment = crypto.createHash('sha256').update(spend_pub + RECEIVE_SCOPE(tenant) + identity_hash).digest();
   if (!pq.verify(publicKey, enrollment, idv_attestation_sig)) fail('Invalid enrollment authority signature');
-  if (!pq.verify(pq.publicKeyFromHex(spend_pub), addressRequestMessage(tenant, kem_pub), proof)) fail('Invalid device signature');
-  const address = { tenant, kem_pub, spend_pub, holder: sealHolder(keys, tenant, identity_hash) };
+  if (!pq.verify(pq.publicKeyFromHex(spend_pub), addressRequestMessage(tenant, kem_pub, spend_point), proof)) fail('Invalid device signature');
+  const address = { tenant, kem_pub, spend_pub, spend_point, holder: sealHolder(keys, tenant, identity_hash) };
   return { ...address, sig: crypto.sign(null, addressMessage(address), privateKey).toString('base64') };
 }
 
 // A receive address this enclave issued for this tenant -> the holder's identity_hash.
 function checkAddress(address, tenant, ctx) {
   const a = address || {};
-  if (a.tenant !== tenant || !pq.PUB_HEX.test(a.spend_pub || '') || typeof a.kem_pub !== 'string' || a.kem_pub.length !== KEM_PUB_BYTES * 2) fail('Invalid receive address');
+  if (a.tenant !== tenant || !pq.PUB_HEX.test(a.spend_pub || '') || !hex32(a.spend_point) || typeof a.kem_pub !== 'string' || a.kem_pub.length !== KEM_PUB_BYTES * 2) fail('Invalid receive address');
   if (!pq.verify(ctx.publicKey, addressMessage(a), a.sig)) fail('Invalid receive address');
   return openHolder(ctx.keys, tenant, a.holder);
 }
@@ -124,9 +137,12 @@ function holderHash(keys, tenant, asset, identityHash, noteID) {
   return crypto.createHmac('sha256', keys.hash).update(`${identityHash}\0${tenant}\0${asset}\0${noteID}`).digest('hex');
 }
 
-// A committed asset's output also signs its commitment and masked amount.
+// What a transfer fixes about its outputs (core shynotes.OutputsHash; the
+// chain recomputes it from the published notes).
 function outputsHash(outputs, committed = false) {
-  return sha256(outputs.map(o => `${o.amount}:${sha256(String(o.kem_ct))}:${o.owner_hash}:${addressID(o.address || {})}` + (committed ? `:${o.commitment}:${o.amount_ct}` : '')).join('\n'));
+  return sha256(outputs.map(o => committed
+    ? `${o.owner_hash}:${o.commitment}:${o.amount_ct}:${sha256(String(o.kem_ct))}`
+    : `${o.owner_hash}:${o.amount}:${sha256(String(o.kem_ct))}`).join('\n'));
 }
 
 function amountCommitment(asset, amount, blindHex) {
@@ -146,9 +162,14 @@ function maskAmount(amount, mask) {
   return b.toString('base64');
 }
 
-// What the spend keys (pay) and the tenant authority (mint, burn) sign.
+// What a payment's spend proof is bound to (core shynotes.PayMessage).
+function payMessage({ asset_id, nonce, beacon_block_hash, issuance_id, input_ids, outputs, committed = false }) {
+  return Buffer.from(sha256(`shynotes-pay-v2\0${asset_id}\0${nonce}\0${beacon_block_hash}\0${issuance_id || ''}\0${(input_ids || []).join(',')}\0${outputsHash(outputs, committed)}`), 'hex');
+}
+
+// What the tenant authority signs (mint, burn).
 function notesMessage(op, { tenant, asset_id, nonce, beacon_block_hash, issuance_id, input_ids, outputs, committed = false }) {
-  return Buffer.from(sha256(`shynotes-${op}-v1\0${tenant}\0${asset_id}\0${nonce}\0${beacon_block_hash}\0${issuance_id || ''}\0${(input_ids || []).join(',')}\0${outputsHash(outputs, committed)}`), 'hex');
+  return Buffer.from(sha256(`shynotes-${op}-authority-v2\0${tenant}\0${asset_id}\0${nonce}\0${beacon_block_hash}\0${issuance_id || ''}\0${(input_ids || []).join(',')}\0${outputsHash(outputs, committed)}`), 'hex');
 }
 
 function noteID(beaconHash, nonce, index) {
@@ -161,7 +182,8 @@ function admissionFailureCode(error) {
     'Invalid receive address': 'invalid_address',
     'Invalid nonce or stale ledger beacon': 'invalid_or_expired_beacon',
     'Invalid note': 'invalid_note',
-    'Invalid spend signature': 'invalid_spend_signature',
+    'Invalid spend proof': 'invalid_spend_proof',
+    'Invalid spend point': 'invalid_address',
     'Does not own the note': 'owner_mismatch',
     'Note is not unspent': 'note_spent',
     'Issuance is not pending': 'issuance_not_pending',
@@ -192,6 +214,8 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
   const byAuthority = (message, sig) => authorities.some(k => pq.verify(k, message, sig));
   const applied = [];
   const openings = [];
+  const transfers = [];
+  let pays = 0;
   const published = new Set(notes.keys());
   let newEnrollments = 0;
 
@@ -202,7 +226,7 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
       if (!hex32(data.submission_nonce) || !hex32(data.beacon_block_hash) || beacons[String(data.beacon_block_height)] !== data.beacon_block_hash) fail('Invalid nonce or stale ledger beacon');
       const outputs = data.outputs;
       const inputs = op === 'pay' ? data.inputs : [];
-      if (!Array.isArray(outputs) || outputs.length > MAX_NOTES || !Array.isArray(inputs) || inputs.length > MAX_NOTES) fail('Unsupported admission envelope');
+      if (!Array.isArray(outputs) || outputs.length > MAX_NOTES || !Array.isArray(inputs) || inputs.length > zk.MAX_INPUTS) fail('Unsupported admission envelope');
       const issuanceID = op === 'mint' ? data.issuance_id : data.burn;
       const ids = outputs.map((_, i) => noteID(data.beacon_block_hash, data.submission_nonce, i));
       const inputIDs = inputs.map(i => i?.note_id);
@@ -216,26 +240,29 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
         if (!amountOK(o?.amount) || !canonicalBase64(o.kem_ct, KEM_CT_BYTES) || !hex32(o.owner_hash) || !hex32(o.tag)) fail('Invalid note');
         if (committed && (!hex32(o.blind) || !canonicalBase64(o.amount_ct, 8) || amountCommitment(asset_id, o.amount, o.blind) !== o.commitment)) fail('Invalid opening');
         const holder = checkAddress(o.address, tenant, ctx);
-        if (noteOwner(o.address.spend_pub, o.tag) !== o.owner_hash) fail('Invalid note');
+        if (noteOwner(o.address.spend_point, o.tag) !== o.owner_hash) fail('Invalid note');
         outTotal += o.amount;
         if (outTotal > MAX_SUPPLY) fail('Value not conserved');
         const payload = committed ? { commitment: o.commitment, amount_ct: o.amount_ct, kem_ct: o.kem_ct } : { amount: o.amount, kem_ct: o.kem_ct };
         return { id: ids[i], holder, opening: committed ? { submission_id: ids[i], amount: o.amount, blind: o.blind } : null, note: { submission_id: ids[i], payload, owner_hash: o.owner_hash } };
       });
-      const message = notesMessage(op, { tenant, asset_id, nonce: data.submission_nonce, beacon_block_hash: data.beacon_block_hash, issuance_id: issuanceID, input_ids: inputIDs, outputs, committed });
+      const fields = { tenant, asset_id, nonce: data.submission_nonce, beacon_block_hash: data.beacon_block_hash, issuance_id: issuanceID, input_ids: inputIDs, outputs, committed };
+      const message = notesMessage(op, fields);
 
       let inTotal = 0;
       const removed = [];
       const inputOpenings = [];
       if (op === 'pay') {
-        if (!inputs.length || !Array.isArray(data.signatures) || data.signatures.length !== inputs.length) fail('Unsupported admission envelope');
-        for (const [k, input] of inputs.entries()) {
+        if (!inputs.length || typeof data.proof !== 'string') fail('Unsupported admission envelope');
+        if (++pays > MAX_RELEASE_PAYS) fail('Too many payments for one release');
+        const owners = [];
+        for (const input of inputs) {
           const note = notes.get(input.note_id);
           if (!note) fail('Note is not unspent');
           if (!hex32(input.tag)) fail('Does not own the note');
           const holder = checkAddress(input.address, tenant, ctx);
-          if (noteOwner(input.address.spend_pub, input.tag) !== note.owner_hash) fail('Does not own the note');
-          if (!pq.verify(pq.publicKeyFromHex(input.address.spend_pub), message, data.signatures[k])) fail('Invalid spend signature');
+          if (noteOwner(input.address.spend_point, input.tag) !== note.owner_hash) fail('Does not own the note');
+          owners.push(note.owner_hash);
           const h = holderHash(ctx.keys, tenant, asset_id, holder, input.note_id);
           if (!holders.has(h)) fail('Does not own the note');
           if (committed) {
@@ -245,6 +272,7 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
           } else inTotal += note.payload.amount;
           removed.push([input.note_id, h]);
         }
+        if (!zk.verifySpend(Buffer.from(data.proof, 'base64'), owners, payMessage(fields))) fail('Invalid spend proof');
       }
 
       let delta = 0;
@@ -253,6 +281,7 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
         if (!hex32(issuanceID) || !is || applied.includes(issuanceID)) fail('Issuance is not pending');
         if ((op === 'mint') !== (is.delta > 0)) fail('Issuance is not pending');
         if (!byAuthority(message, data.authority_sig)) fail('Invalid authority signature');
+        if (op === 'mint' && is.mint_outputs !== outputsHash(outputs, committed)) fail('Issuance is not pending');
         delta = is.delta;
       } else if (op === 'mint') fail('Issuance is not pending');
       if (outTotal !== inTotal + delta) fail('Value not conserved');
@@ -273,6 +302,9 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
         newEnrollments++;
       }
       if (issuanceID !== undefined) applied.push(issuanceID);
+      transfers.push({ op, submission_nonce: data.submission_nonce, beacon_block_hash: data.beacon_block_hash,
+        ...(issuanceID !== undefined ? { issuance_id: issuanceID } : {}), ...(op === 'pay' ? { inputs: inputIDs } : {}),
+        outputs: outputs.length, ...(op === 'pay' ? { proof: data.proof } : {}) });
     } catch (error) { error.submissionIndex = submissionIndex; throw error; }
   }
   if (notes.size !== holders.size) fail('Admission broke count-match');
@@ -284,6 +316,7 @@ function buildNotesRelease({ tenant, asset_id, snapshot, issuances, envelopes, a
   };
   if (applied.length) release.applied = applied;
   if (openings.length) release.openings = openings;
+  if (transfers.length) release.transfers = transfers;
   return release;
 }
 
@@ -295,5 +328,5 @@ function signNotesRelease(release, privateKey) {
 
 module.exports = {
   RECEIVE_SCOPE, notesKeys, noteOwner, addressID, addressRequestMessage, issueAddress, checkAddress,
-  holderHash, outputsHash, notesMessage, amountCommitment, amountKeys, maskAmount, noteID, buildNotesRelease, signNotesRelease, admissionFailureCode,
+  holderHash, outputsHash, payMessage, notesMessage, amountCommitment, amountKeys, maskAmount, noteID, buildNotesRelease, signNotesRelease, admissionFailureCode,
 };

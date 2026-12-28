@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const pq = require('./pqKey.cjs');
 const { recordsRoot } = require('./twoListPublication.cjs');
 const N = require('./notesPublication.cjs');
+const zk = require('./zkNotes.cjs');
 
 const sha = v => crypto.createHash('sha256').update(v).digest('hex');
 const enclave = crypto.generateKeyPairSync('ml-dsa-65');
@@ -31,31 +32,50 @@ function snapshotOf(release) {
 // A payee: an enrollment for oneway/notes/receive and the address issued from it.
 function payee(name) {
   const spend = keyPair();
+  const secret = crypto.randomBytes(32).toString('hex'); // the device's spend secret
+  const spend_point = zk.notePoint(secret);
   const identity = sha('person:' + name);
   const kem_pub = crypto.randomBytes(1184).toString('hex');
   const enrollment = sign(enclave.privateKey, crypto.createHash('sha256').update(spend.pub + N.RECEIVE_SCOPE(TENANT) + identity).digest());
-  const address = N.issueAddress({ tenant: TENANT, kem_pub, spend_pub: spend.pub, identity_hash: identity, idv_attestation_sig: enrollment,
-    proof: sign(spend.priv, Buffer.from(N.addressRequestMessage(TENANT, kem_pub))) }, ctx);
-  return { spend, identity, address };
+  const address = N.issueAddress({ tenant: TENANT, kem_pub, spend_pub: spend.pub, spend_point, identity_hash: identity, idv_attestation_sig: enrollment,
+    proof: sign(spend.priv, Buffer.from(N.addressRequestMessage(TENANT, kem_pub, spend_point))) }, ctx);
+  return { spend, secret, identity, address };
 }
 
 // What a payer makes for an address (the tag would come from the KEM's shared secret).
 function output(to, amount) {
   const tag = crypto.randomBytes(32).toString('hex');
-  return { amount, kem_ct: crypto.randomBytes(1088).toString('base64'), owner_hash: N.noteOwner(to.address.spend_pub, tag), tag, address: to.address };
+  return { amount, kem_ct: crypto.randomBytes(1088).toString('base64'), owner_hash: N.noteOwner(to.address.spend_point, tag), tag, address: to.address };
 }
 
 function envelope(op, fields, signers = [], authorityKey = null) {
   const data = { scoping_id: ASSET, submission_nonce: crypto.randomBytes(32).toString('hex'), beacon_block_hash: BEACON, beacon_block_height: 9, ...fields };
   const message = N.notesMessage(op, { tenant: TENANT, asset_id: ASSET, nonce: data.submission_nonce, beacon_block_hash: BEACON,
     issuance_id: op === 'mint' ? data.issuance_id : data.burn, input_ids: (data.inputs || []).map(i => i.note_id), outputs: data.outputs });
-  if (op === 'pay') data.signatures = signers.map(s => sign(s.priv, message));
+  if (op === 'pay') data.proof = prove(data, signers);
   if (authorityKey) data.authority_sig = sign(authorityKey.priv, message);
   return { op, data };
 }
 
+// The holders' one spend proof over a payment (signers: each input's payee).
+function prove(data, signers, committed = false) {
+  const msg = N.payMessage({ asset_id: ASSET, nonce: data.submission_nonce, beacon_block_hash: data.beacon_block_hash, issuance_id: data.burn,
+    input_ids: data.inputs.map(i => i.note_id), outputs: data.outputs, committed });
+  return zk.proveSpend(data.inputs.map((i, k) => ({ secretHex: signers[k].secret, tagHex: i.tag })), msg).toString('base64');
+}
+
+// A pending mint issuance as the tenant authority records it: naming the
+// outputs of the mint envelope that carries it (unless the test set its own).
+function withMintOutputs(issuances, envelopes, committed = false) {
+  return issuances.map(i => {
+    if (!(i.delta > 0) || i.mint_outputs) return i;
+    const e = envelopes.find(x => x.op === 'mint' && x.data.issuance_id === i.issuance_id);
+    return e ? { ...i, mint_outputs: N.outputsHash(e.data.outputs, committed) } : i;
+  });
+}
+
 const build = (release, envelopes, issuances = []) => N.buildNotesRelease({ tenant: TENANT, asset_id: ASSET, snapshot: snapshotOf(release),
-  issuances, envelopes, authorityKeys: [authority.pub], beacons }, ctx);
+  issuances: withMintOutputs(issuances, envelopes), envelopes, authorityKeys: [authority.pub], beacons }, ctx);
 const rejects = (fn, code) => assert.throws(fn, e => N.admissionFailureCode(e) === code);
 
 test('mint: List 1 holds the note, List 2 a per-note holder hash, nothing pairs them', () => {
@@ -74,7 +94,7 @@ test('mint: List 1 holds the note, List 2 a per-note holder hash, nothing pairs 
   void bob;
 });
 
-test('pay: the spend key and tag move a note; double spends and theft are refused', () => {
+test('pay: the spend secret and tag move a note, by a proof the chain checks; double spends and theft are refused', () => {
   const alice = payee('alice'), bob = payee('bob'), mallory = payee('mallory');
   const mint = { issuance_id: sha('mint-2'), asset_id: ASSET, delta: 100, applied: false };
   const first = output(alice, 100);
@@ -82,7 +102,7 @@ test('pay: the spend key and tag move a note; double spends and theft are refuse
   const noteID = minted.submissions[0].submission_id;
   const input = { note_id: noteID, tag: first.tag, address: alice.address };
 
-  const pay = envelope('pay', { inputs: [input], outputs: [output(bob, 30), output(alice, 70)] }, [alice.spend]);
+  const pay = envelope('pay', { inputs: [input], outputs: [output(bob, 30), output(alice, 70)] }, [alice]);
   const paid = build(minted, [pay]);
   assert.strictEqual(paid.submissions.length, 2);
   assert.strictEqual(paid.participants.length, 2);
@@ -93,18 +113,25 @@ test('pay: the spend key and tag move a note; double spends and theft are refuse
   // Same envelope again against the new records: already published, so no change.
   assert.deepStrictEqual(build(paid, [pay]).submissions, paid.submissions);
   // A second spend of the same note.
-  rejects(() => build(paid, [envelope('pay', { inputs: [input], outputs: [output(mallory, 100)] }, [alice.spend])]), 'note_spent');
-  // Mallory knows the tag (she could be the payer) but not alice's spend key.
-  rejects(() => build(minted, [envelope('pay', { inputs: [input], outputs: [output(mallory, 100)] }, [mallory.spend])]), 'invalid_spend_signature');
+  rejects(() => build(paid, [envelope('pay', { inputs: [input], outputs: [output(mallory, 100)] }, [alice])]), 'note_spent');
+  // Mallory knows the point and the tag (she could be the payer) but not alice's spend secret.
+  rejects(() => build(minted, [envelope('pay', { inputs: [input], outputs: [output(mallory, 100)] }, [mallory])]), 'invalid_spend_proof');
+  // The proof fixes the outputs: the gate can't redirect them.
+  const redirected = structuredClone(pay);
+  redirected.data.outputs[0] = output(mallory, 30);
+  rejects(() => build(minted, [redirected]), 'invalid_spend_proof');
+  // The release carries the payment's transfer for the chain, and no spend key or point.
+  assert.deepStrictEqual(paid.transfers, [{ op: 'pay', submission_nonce: pay.data.submission_nonce, beacon_block_hash: BEACON, inputs: [noteID], outputs: 2, proof: pay.data.proof }]);
+  for (const leak of [alice.address.spend_pub, alice.address.spend_point, alice.secret]) assert.ok(!JSON.stringify(paid).includes(leak));
   // Mallory's own address with alice's note: the owner commitment does not match.
-  rejects(() => build(minted, [envelope('pay', { inputs: [{ ...input, address: mallory.address }], outputs: [output(mallory, 100)] }, [mallory.spend])]), 'owner_mismatch');
+  rejects(() => build(minted, [envelope('pay', { inputs: [{ ...input, address: mallory.address }], outputs: [output(mallory, 100)] }, [mallory])]), 'owner_mismatch');
   // Value created from nothing.
-  rejects(() => build(minted, [envelope('pay', { inputs: [input], outputs: [output(bob, 101)] }, [alice.spend])]), 'value_not_conserved');
+  rejects(() => build(minted, [envelope('pay', { inputs: [input], outputs: [output(bob, 101)] }, [alice])]), 'value_not_conserved');
   // A forged address (not this enclave's signature).
   const forged = { ...output(bob, 100), address: { ...bob.address, kem_pub: crypto.randomBytes(1184).toString('hex') } };
-  rejects(() => build(minted, [envelope('pay', { inputs: [input], outputs: [forged] }, [alice.spend])]), 'invalid_address');
+  rejects(() => build(minted, [envelope('pay', { inputs: [input], outputs: [forged] }, [alice])]), 'invalid_address');
   // Another tenant's address.
-  rejects(() => build(minted, [envelope('pay', { inputs: [input], outputs: [{ ...output(bob, 100), address: { ...bob.address, tenant: 'vaults' } }] }, [alice.spend])]), 'invalid_address');
+  rejects(() => build(minted, [envelope('pay', { inputs: [input], outputs: [{ ...output(bob, 100), address: { ...bob.address, tenant: 'vaults' } }] }, [alice])]), 'invalid_address');
   // A stale beacon.
   rejects(() => build(minted, [{ op: 'pay', data: { ...pay.data, beacon_block_height: 8 } }]), 'invalid_or_expired_beacon');
 });
@@ -123,29 +150,36 @@ test('issuances: mints and burns need a pending issuance and the tenant authorit
   rejects(() => build(null, [envelope('mint', { issuance_id: mint.issuance_id, outputs: [output(alice, 50)] }, [], authority),
     envelope('mint', { issuance_id: mint.issuance_id, outputs: [output(alice, 50)] }, [], authority)], [mint]), 'issuance_not_pending');
 
+  // A mint placed anywhere but the notes its issuance names.
+  rejects(() => build(null, [envelope('mint', { issuance_id: mint.issuance_id, outputs: [output(bob, 50)] }, [], authority)], [{ ...mint, mint_outputs: N.outputsHash([out]) }]), 'issuance_not_pending');
+
   const minted = build(null, [envelope('mint', { issuance_id: mint.issuance_id, outputs: [out] }, [], authority)], [mint]);
+  assert.deepStrictEqual(minted.transfers, [{ op: 'mint', submission_nonce: minted.transfers[0].submission_nonce, beacon_block_hash: BEACON, issuance_id: mint.issuance_id, outputs: 1 }]);
   const input = { note_id: minted.submissions[0].submission_id, tag: out.tag, address: alice.address };
   const burn = { issuance_id: sha('burn-1'), asset_id: ASSET, delta: -20, applied: false };
   // A burn without the authority's co-signature.
-  rejects(() => build(minted, [envelope('pay', { inputs: [input], outputs: [output(alice, 30)], burn: burn.issuance_id }, [alice.spend])], [burn]), 'invalid_authority_signature');
+  rejects(() => build(minted, [envelope('pay', { inputs: [input], outputs: [output(alice, 30)], burn: burn.issuance_id }, [alice])], [burn]), 'invalid_authority_signature');
   // A mint issuance cannot be used as a burn.
-  rejects(() => build(minted, [envelope('pay', { inputs: [input], outputs: [output(alice, 30)], burn: mint.issuance_id }, [alice.spend], authority)], [{ ...mint }]), 'issuance_not_pending');
-  const burned = build(minted, [envelope('pay', { inputs: [input], outputs: [output(alice, 30)], burn: burn.issuance_id }, [alice.spend], authority)], [burn]);
+  rejects(() => build(minted, [envelope('pay', { inputs: [input], outputs: [output(alice, 30)], burn: mint.issuance_id }, [alice], authority)], [{ ...mint }]), 'issuance_not_pending');
+  const burned = build(minted, [envelope('pay', { inputs: [input], outputs: [output(alice, 30)], burn: burn.issuance_id }, [alice], authority)], [burn]);
   assert.deepStrictEqual(burned.applied, [burn.issuance_id]);
   assert.strictEqual(burned.submissions[0].payload.amount, 30);
 });
 
-test('addresses need the receive-scope enrollment and the spend key', () => {
+test('addresses need the receive-scope enrollment and the device key over the receive key and spend point', () => {
   const spend = keyPair();
+  const spend_point = zk.notePoint(crypto.randomBytes(32).toString('hex'));
   const identity = sha('person:carol');
   const kem_pub = crypto.randomBytes(1184).toString('hex');
-  const proof = sign(spend.priv, Buffer.from(N.addressRequestMessage(TENANT, kem_pub)));
+  const proof = sign(spend.priv, Buffer.from(N.addressRequestMessage(TENANT, kem_pub, spend_point)));
   const wrongScope = sign(enclave.privateKey, crypto.createHash('sha256').update(spend.pub + 'oneway/store/x' + identity).digest());
-  assert.throws(() => N.issueAddress({ tenant: TENANT, kem_pub, spend_pub: spend.pub, identity_hash: identity, idv_attestation_sig: wrongScope, proof }, ctx), /enrollment/);
+  assert.throws(() => N.issueAddress({ tenant: TENANT, kem_pub, spend_pub: spend.pub, spend_point, identity_hash: identity, idv_attestation_sig: wrongScope, proof }, ctx), /enrollment/);
   const enrollment = sign(enclave.privateKey, crypto.createHash('sha256').update(spend.pub + N.RECEIVE_SCOPE(TENANT) + identity).digest());
   const otherKem = crypto.randomBytes(1184).toString('hex');
-  assert.throws(() => N.issueAddress({ tenant: TENANT, kem_pub: otherKem, spend_pub: spend.pub, identity_hash: identity, idv_attestation_sig: enrollment, proof }, ctx), /device signature/);
-  const a = N.issueAddress({ tenant: TENANT, kem_pub, spend_pub: spend.pub, identity_hash: identity, idv_attestation_sig: enrollment, proof }, ctx);
+  assert.throws(() => N.issueAddress({ tenant: TENANT, kem_pub: otherKem, spend_pub: spend.pub, spend_point, identity_hash: identity, idv_attestation_sig: enrollment, proof }, ctx), /device signature/);
+  // Another spend point than the device chose.
+  assert.throws(() => N.issueAddress({ tenant: TENANT, kem_pub, spend_pub: spend.pub, spend_point: zk.notePoint('11'.repeat(32)), identity_hash: identity, idv_attestation_sig: enrollment, proof }, ctx), /device signature/);
+  const a = N.issueAddress({ tenant: TENANT, kem_pub, spend_pub: spend.pub, spend_point, identity_hash: identity, idv_attestation_sig: enrollment, proof }, ctx);
   assert.strictEqual(N.checkAddress(a, TENANT, ctx), identity);
   assert.ok(!JSON.stringify(a).includes(identity), 'the address carries the identity sealed, never in the clear');
 });
@@ -161,12 +195,12 @@ test('committed asset: commitments on the ledger, openings to the gate, public o
     const data = { scoping_id: ASSET, submission_nonce: crypto.randomBytes(32).toString('hex'), beacon_block_hash: BEACON, beacon_block_height: 9, ...fields };
     const message = N.notesMessage(op, { tenant: TENANT, asset_id: ASSET, nonce: data.submission_nonce, beacon_block_hash: BEACON,
       issuance_id: op === 'mint' ? data.issuance_id : data.burn, input_ids: (data.inputs || []).map(i => i.note_id), outputs: data.outputs, committed: true });
-    if (op === 'pay') data.signatures = signers.map(s => sign(s.priv, message));
+    if (op === 'pay') data.proof = prove(data, signers, true);
     if (authorityKey) data.authority_sig = sign(authorityKey.priv, message);
     return { op, data };
   };
   const cbuild = (release, envelopes, issuances = []) => N.buildNotesRelease({ tenant: TENANT, asset_id: ASSET, snapshot: snapshotOf(release),
-    issuances, envelopes, authorityKeys: [authority.pub], beacons, committed: true }, ctx);
+    issuances: withMintOutputs(issuances, envelopes, true), envelopes, authorityKeys: [authority.pub], beacons, committed: true }, ctx);
 
   const mint = { issuance_id: sha('cmint'), asset_id: ASSET, delta: 100, applied: false };
   const first = cout(alice, 100);
@@ -180,19 +214,19 @@ test('committed asset: commitments on the ledger, openings to the gate, public o
   const input = { note_id: noteID, tag: first.tag, address: alice.address, amount: 100, blind: first.blind };
   // A hidden transfer: no amounts and no openings in the release.
   const toBob = cout(bob, 30), change = cout(alice, 70);
-  const paid = cbuild(minted, [cenv('pay', { inputs: [input], outputs: [toBob, change] }, [alice.spend])]);
+  const paid = cbuild(minted, [cenv('pay', { inputs: [input], outputs: [toBob, change] }, [alice])]);
   assert.strictEqual(paid.openings, undefined);
   assert.ok(!JSON.stringify(paid).includes('"amount"'));
-  rejects(() => cbuild(minted, [cenv('pay', { inputs: [{ ...input, amount: 120 }], outputs: [cout(bob, 120)] }, [alice.spend])]), 'invalid_opening');
-  rejects(() => cbuild(minted, [cenv('pay', { inputs: [input], outputs: [cout(bob, 31), cout(alice, 70)] }, [alice.spend])]), 'value_not_conserved');
+  rejects(() => cbuild(minted, [cenv('pay', { inputs: [{ ...input, amount: 120 }], outputs: [cout(bob, 120)] }, [alice])]), 'invalid_opening');
+  rejects(() => cbuild(minted, [cenv('pay', { inputs: [input], outputs: [cout(bob, 31), cout(alice, 70)] }, [alice])]), 'value_not_conserved');
 
   // Redemption: Bob burns his whole published note; change is refused.
   const bobNote = paid.submissions.find(s => s.payload.commitment === toBob.commitment).submission_id;
   const burn = { issuance_id: sha('cburn'), asset_id: ASSET, delta: -30, applied: false };
   const bobIn = { note_id: bobNote, tag: toBob.tag, address: bob.address, amount: 30, blind: toBob.blind };
-  const redeemed = cbuild(paid, [cenv('pay', { inputs: [bobIn], outputs: [], burn: burn.issuance_id }, [bob.spend], authority)], [burn]);
+  const redeemed = cbuild(paid, [cenv('pay', { inputs: [bobIn], outputs: [], burn: burn.issuance_id }, [bob], authority)], [burn]);
   assert.deepStrictEqual(redeemed.openings, [{ submission_id: bobNote, amount: 30, blind: toBob.blind }]);
   assert.strictEqual(redeemed.submissions.length, 1);
   const partial = { ...burn, delta: -10 };
-  rejects(() => cbuild(paid, [cenv('pay', { inputs: [bobIn], outputs: [cout(bob, 20)], burn: burn.issuance_id }, [bob.spend], authority)], [partial]), 'redemption_not_whole');
+  rejects(() => cbuild(paid, [cenv('pay', { inputs: [bobIn], outputs: [cout(bob, 20)], burn: burn.issuance_id }, [bob], authority)], [partial]), 'redemption_not_whole');
 });
