@@ -1111,7 +1111,7 @@ async function admitNotes(req, res) {
       ledgerQuery(rpc, `/${tenant}/notes/records/${scoping_id}`), ledgerQuery(rpc, `/${tenant}/notes/issuances/${scoping_id}`), ledgerBeacons(rpc), tenantManifest(ledger, tenant),
       ledgerQuery(rpc, `/${tenant}/notes/asset/${scoping_id}`)]);
     const release = NOTES.buildNotesRelease({ tenant, asset_id: scoping_id, snapshot, issuances, envelopes: submissions,
-      authorityKeys: manifest?.governance?.authority_keys || [], beacons, committed: asset?.committed === true }, NOTES_CTX);
+      authorityKeys: manifest?.governance?.authority_keys || [], beacons, committed: asset?.committed === true, reconcileKey: tenantReconcileKey(manifest) }, NOTES_CTX);
     return res.json(NOTES.signNotesRelease(release, PRIVATE_KEY_OBJ));
   } catch (error) {
     if (Number.isInteger(error.submissionIndex)) {
@@ -1381,6 +1381,7 @@ app.post("/recovery/tenant/authorize", async (req, res) => {
   const rpc = TWO_LIST_LEDGERS[ledger];
   const [tenant, core, scopingId, extra] = typeof scope === "string" ? scope.split("/") : [];
   const hex32 = (v) => /^[0-9a-f]{64}$/.test(String(v));
+  if (core === "notes") return authorizeNotesRecovery(req, res, { rpc, tenant, scopingId, extra, data, op, ledger });
   const voting = core === "voting";
   const shapeOk = voting
     ? data && data.voter_pub_key === req.body.voter_pub_key && hex32(data.new_submission_nonce) && Array.isArray(data.new_choices)
@@ -1422,6 +1423,43 @@ app.post("/recovery/tenant/authorize", async (req, res) => {
     return res.status(e.notFound ? 404 : 503).json({ error: "Recovery lookup unavailable" });
   }
 });
+
+// Wire notes (scope "<tenant>/notes/<asset>", op "recover"): a lost phone's
+// notes move to the same person's new receive address. The new device proves
+// its Didit credential (as /attest does, for any Didit-enrolled device: the
+// receive identity came from /attest), which gives the identity_hash for
+// "<tenant>/notes/receive"; every input must be a live note whose List 2
+// holder hash is that identity's (this enclave derives it). The tenant's RA
+// co-signs only notes paid to addresses that person registered with it. The
+// approval binds the inputs, nonce, beacon and outputs hash
+// (recoveryAuthorizations.cjs); the gate and the chain check it again.
+async function authorizeNotesRecovery(req, res, { rpc, tenant, scopingId, extra, data, op, ledger }) {
+  const hex32 = (v) => /^[0-9a-f]{64}$/.test(String(v));
+  if (!rpc || op !== "recover" || extra !== undefined || !TENANT_ID.test(tenant || "") || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(scopingId || "") || !data ||
+    data.scoping_id !== scopingId || !hex32(data.identity_hash) || !hex32(data.submission_nonce) || !hex32(data.beacon_block_hash) || !hex32(data.outputs_hash) ||
+    !Array.isArray(data.inputs) || !data.inputs.length || data.inputs.length > 32 || !data.inputs.every(hex32) || new Set(data.inputs).size !== data.inputs.length) {
+    return res.status(400).json({ error: "Invalid recovery request" });
+  }
+  const { provenDocument } = require("./identusAdmission.cjs");
+  const documentKey = provenDocument(db, req.body);
+  if (!documentKey) return res.status(403).json({ error: "This device isn't enrolled with Didit, or the request is stale", code: "device_not_enrolled" });
+  if (require("./identityHash.cjs").identityHashOf(documentKey, NOTES.RECEIVE_SCOPE(tenant)) !== data.identity_hash) return res.status(403).json({ error: "Recovery identity mismatch", code: "identity_mismatch" });
+  try {
+    const [snapshot, manifest, asset] = await Promise.all([ledgerQuery(rpc, `/${tenant}/notes/records/${scopingId}`), tenantManifest(ledger, tenant), ledgerQuery(rpc, `/${tenant}/notes/asset/${scopingId}`)]);
+    if (!tenantReconcileKey(manifest)) return res.status(409).json({ error: "This tenant has no reconciling authority, so it has no recovery", code: "no_reconciling_authority" });
+    if (asset?.committed === true) return res.status(409).json({ error: "A committed asset's notes can't be recovered: their openings were on the lost phone", code: "committed_asset" });
+    const records = JSON.parse(snapshot.records);
+    const live = new Set(records.submissions.map((n) => n.submission_id));
+    const holders = new Set(records.participants.map((p) => p.identity_hash));
+    if (data.inputs.some((id) => !live.has(id))) return res.status(409).json({ error: "Recovery target changed; retry", code: "target_changed" });
+    if (data.inputs.some((id) => !holders.has(NOTES.holderHash(NOTES_CTX.keys, tenant, scopingId, data.identity_hash, id)))) {
+      return res.status(403).json({ error: "Those notes aren't this person's", code: "not_yours" });
+    }
+    return res.json(require("./recoveryAuthorizations.cjs").createNotesRecoveryApproval(tenant, data, PRIVATE_KEY_OBJ));
+  } catch (e) {
+    return res.status(e.notFound ? 404 : 503).json({ error: "Recovery lookup unavailable" });
+  }
+}
 
 app.post("/enroll/wallet", async (req, res) => {
   const { ledger, scope } = req.body || {};

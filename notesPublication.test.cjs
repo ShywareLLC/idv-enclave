@@ -230,3 +230,58 @@ test('committed asset: commitments on the ledger, openings to the gate, public o
   const partial = { ...burn, delta: -10 };
   rejects(() => cbuild(paid, [cenv('pay', { inputs: [bobIn], outputs: [cout(bob, 20)], burn: burn.issuance_id }, [bob], authority)], [partial]), 'redemption_not_whole');
 });
+
+test('recover: a lost phone\'s notes move to the same person\'s new address only with the enclave\'s and the RA\'s approval', () => {
+  const A = require('./recoveryAuthorizations.cjs');
+  const ra = crypto.generateKeyPairSync('ml-dsa-65');
+  const alice = payee('alice'), bob = payee('bob');
+  const aliceNew = payee('alice'); // a new phone: new keys, the same receive identity
+  assert.strictEqual(aliceNew.identity, alice.identity);
+  const mint = { issuance_id: sha('mint-r'), asset_id: ASSET, delta: 100, applied: false };
+  const minted = build(null, [envelope('mint', { issuance_id: mint.issuance_id, outputs: [output(alice, 60), output(alice, 40)] }, [], authority)], [mint]);
+  const ids = minted.submissions.map(s => s.submission_id).sort();
+  const recoverBuild = (release, envs) => N.buildNotesRelease({ tenant: TENANT, asset_id: ASSET, snapshot: snapshotOf(release), issuances: [], envelopes: envs,
+    authorityKeys: [authority.pub], beacons, reconcileKey: ra.publicKey }, ctx);
+
+  // identity: whose approval the enclave signed; raKey: who co-signs.
+  function recovery(inputs, outputs, identity = alice.identity, raKey = ra.privateKey) {
+    const data = { scoping_id: ASSET, submission_nonce: crypto.randomBytes(32).toString('hex'), beacon_block_hash: BEACON, beacon_block_height: 9, inputs, outputs };
+    const bound = { scoping_id: ASSET, identity_hash: identity, inputs, submission_nonce: data.submission_nonce, beacon_block_hash: BEACON, outputs_hash: N.outputsHash(outputs) };
+    const approval = A.createNotesRecoveryApproval(TENANT, bound, enclave.privateKey);
+    const d = (domain, p) => crypto.createHash('sha256').update(domain + '\0' + p).digest();
+    approval.reconciliation_signature = sign(raKey, d('shynotes-reconcile-v1', approval.payload));
+    approval.chain_reconciliation_signature = sign(raKey, d('shynotes-chain-recover-v1', approval.chain_payload));
+    return { op: 'recover', data: { ...data, recovery_authorization: approval } };
+  }
+
+  const ok = recovery(ids, [output(aliceNew, 100)]);
+  const moved = recoverBuild(minted, [ok]);
+  assert.strictEqual(moved.submissions.length, 1);
+  assert.strictEqual(moved.participants.length, 1);
+  assert.strictEqual(moved.submissions[0].payload.amount, 100);
+  const t = moved.transfers[0];
+  assert.deepStrictEqual(Object.keys(t), ['op', 'submission_nonce', 'beacon_block_hash', 'inputs', 'outputs', 'recovery']);
+  assert.deepStrictEqual(t.inputs, ids);
+  const chain = JSON.parse(Buffer.from(t.recovery.payload, 'base64').toString());
+  assert.deepStrictEqual(Object.keys(chain), ['contract', 'scoping_id', 'submission_nonce', 'beacon_block_hash', 'inputs', 'outputs_hash']);
+  for (const leak of [alice.identity, aliceNew.address.spend_pub, aliceNew.address.spend_point]) assert.ok(!JSON.stringify(moved).includes(leak), 'no identity or key on the ledger');
+  // The new phone then spends them with its own secret.
+  assert.ok(build(moved, [envelope('pay', { inputs: [{ note_id: moved.submissions[0].submission_id, tag: ok.data.outputs[0].tag, address: aliceNew.address }], outputs: [output(bob, 100)] }, [aliceNew])]));
+
+  // The RA alone, or the enclave alone, can't move them.
+  rejects(() => recoverBuild(minted, [recovery(ids, [output(aliceNew, 100)], alice.identity, crypto.generateKeyPairSync('ml-dsa-65').privateKey)]), 'recovery_unauthorized');
+  rejects(() => N.buildNotesRelease({ tenant: TENANT, asset_id: ASSET, snapshot: snapshotOf(minted), issuances: [], envelopes: [ok], authorityKeys: [authority.pub], beacons }, ctx), 'recovery_unauthorized');
+  // Only to the same person: not to bob's address.
+  rejects(() => recoverBuild(minted, [recovery(ids, [output(bob, 100)])]), 'recovery_refused');
+  // Bob's approved identity doesn't own alice's notes (their List 2 hashes are alice's).
+  rejects(() => recoverBuild(minted, [recovery(ids, [output(bob, 100)], bob.identity)]), 'owner_mismatch');
+  // The approval fixes the outputs and the inputs.
+  const redirected = structuredClone(ok);
+  redirected.data.outputs = [output(aliceNew, 100)];
+  rejects(() => recoverBuild(minted, [redirected]), 'recovery_unauthorized');
+  rejects(() => recoverBuild(minted, [recovery(ids, [output(aliceNew, 101)])]), 'value_not_conserved');
+  // A recovery names no burn.
+  const burning = recovery(ids, [output(aliceNew, 100)]);
+  burning.data.burn = sha('burn');
+  rejects(() => recoverBuild(minted, [burning]), 'invalid_envelope');
+});
