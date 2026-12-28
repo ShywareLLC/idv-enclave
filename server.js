@@ -1230,17 +1230,22 @@ const NOTES = require("./notesPublication.cjs");
 const NOTES_CTX = { keys: NOTES.notesKeys(ROOT_SEED), publicKey: PUBLIC_KEY_OBJ, privateKey: PRIVATE_KEY_OBJ };
 
 // One asset's notes: the scope is the asset id; the gate reads the records,
-// the pending issuances, recent block hashes and the tenant's authority keys
-// from the ledger itself.
+// the pending issuances, recent block hashes, the tenant's authority keys, the
+// spent nullifiers, whether each named note root is one the chain held, and
+// the member registry's current roots, all from the ledger itself.
 async function admitNotes(req, res) {
   const { ledger, tenant, scoping_id, submissions } = req.body || {};
   const rpc = TWO_LIST_LEDGERS[ledger];
   if (!rpc || !TENANT_ID.test(String(tenant)) || typeof scoping_id !== "string" || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(scoping_id) || !Array.isArray(submissions)) return res.status(400).json({ error: "Invalid admission request" });
   try {
-    const [snapshot, issuances, beacons, manifest] = await Promise.all([
-      ledgerQuery(rpc, `/${tenant}/notes/records/${scoping_id}`), ledgerQuery(rpc, `/${tenant}/notes/issuances/${scoping_id}`), ledgerBeacons(rpc), tenantManifest(ledger, tenant)]);
+    const named = [...new Set(submissions.map((e) => e?.data?.notes_root).filter((r) => typeof r === "string" && /^[0-9a-f]{64}$/.test(r)))].slice(0, 64);
+    const [snapshot, issuances, beacons, manifest, nullifiers, registry, known] = await Promise.all([
+      ledgerQuery(rpc, `/${tenant}/notes/records/${scoping_id}`), ledgerQuery(rpc, `/${tenant}/notes/issuances/${scoping_id}`), ledgerBeacons(rpc), tenantManifest(ledger, tenant),
+      ledgerQuery(rpc, `/${tenant}/notes/nullifiers/${scoping_id}`), ledgerQuery(rpc, `/${tenant}/members/registry`).catch(() => ({ roots: [] })),
+      Promise.all(named.map((r) => ledgerQuery(rpc, `/${tenant}/notes/root/${scoping_id}/${r}`).then((k) => (k?.known ? r : null))))]);
+    const chain = { nullifiers: new Set(nullifiers || []), notesRoots: new Set(known.filter(Boolean)), registryRoots: new Set(registry?.roots || []) };
     const release = NOTES.buildNotesRelease({ tenant, asset_id: scoping_id, snapshot, issuances, envelopes: submissions,
-      authorityKeys: manifest?.governance?.authority_keys || [], beacons }, NOTES_CTX);
+      authorityKeys: manifest?.governance?.authority_keys || [], beacons, chain }, NOTES_CTX);
     return res.json(NOTES.signNotesRelease(release, PRIVATE_KEY_OBJ));
   } catch (error) {
     if (Number.isInteger(error.submissionIndex)) {
@@ -1248,9 +1253,48 @@ async function admitNotes(req, res) {
       console.warn("Notes admission rejected: " + code);
       return res.status(403).json({ error: "Publication admission rejected", reason: code, submission_index: error.submissionIndex });
     }
+    if (error.message === "Nothing to publish") return res.status(409).json({ error: "Nothing to publish" });
     return res.status(error.notFound ? 404 : 503).json({ error: "Publication admission unavailable" });
   }
 }
+
+// POST /notes/wire {ledger, tenant, kem_pub, ...proof}: this enclave's half of
+// the person's wire key, and a ticket for the reconciling authority's half
+// (sealed by the RA to kem_pub, a one-time ML-KEM-768 key of the device). The
+// proof is the tenant's identity source for "<tenant>/notes/wire": an ID
+// token from its sign-in (identity.provider "none"), or a Didit device proof
+// (provider "didit", MAC'd for that scope). Served only over Oblivious HTTP:
+// the half never crosses a relay readable.
+app.post("/notes/wire", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (req.socket.localPort !== OHTTP_INNER_PORT) return res.status(403).json({ error: "Wire keys are served only over Oblivious HTTP", code: "sealed_only" });
+  const { ledger, tenant, kem_pub: kemPub } = req.body || {};
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  if (!rpc || !TENANT_ID.test(String(tenant || ""))) return res.status(400).json({ error: "Invalid wire key request" });
+  let manifest;
+  try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
+  if (manifest === null) return res.status(404).json({ error: "Unknown tenant" });
+  const hashes = require("./identityHash.cjs");
+  const scope = NOTES.WIRE_SCOPE(tenant);
+  let person;
+  if (manifest?.identity?.provider === "none") {
+    const acct = await signedInAccount(req, res, tenant, ledger);
+    if (!acct) return;
+    person = hashes.accountIdentityHashOf(acct.issuer, acct.sub, scope);
+  } else if (manifest?.identity?.provider === "didit") {
+    const { provenDocument } = require("./identusAdmission.cjs");
+    const documentKey = provenDocument(db, { ...req.body, scope });
+    if (!documentKey) return res.status(403).json({ error: "This device isn't enrolled with Didit for this tenant, or the request is stale", code: "device_not_enrolled" });
+    person = hashes.identityHashOf(documentKey, scope);
+  } else {
+    return res.status(403).json({ error: "This tenant's identity provider has no wire key", code: "scope_refused" });
+  }
+  try {
+    return res.json({ half: NOTES.wireHalf(NOTES_CTX.keys, tenant, person), ticket: NOTES.wireTicket(NOTES_CTX.keys, tenant, person, kemPub, PRIVATE_KEY_OBJ) });
+  } catch (error) {
+    return res.status(400).json({ error: error.message });
+  }
+});
 
 // POST /notes/address {ledger, tenant, kem_pub, spend_pub, identity_hash,
 // idv_attestation_sig, proof}: a reusable receive address for a tenant whose
