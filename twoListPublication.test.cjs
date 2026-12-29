@@ -236,3 +236,23 @@ test('the eligibility authority: a rescinded pair leaves, a restricted participa
   assert.throws(() => buildTwoListRelease({ core: 'store', tenant: 'keybox', snapshot: pausedSnap, submissions: [], authorityPublicKey: enclave.publicKey, beacons, eligibility: { actions: [], ownersOf: () => new Set(), removalOnly: true } }), /Nothing to remove/);
   assert.throws(() => buildTwoListRelease({ core: 'store', tenant: 'keybox', snapshot: listed, submissions: [carol.envelope('submit', { c: 'c' })], authorityPublicKey: enclave.publicKey, beacons, eligibility: { actions, ownersOf: () => new Set() } }), /entry not found/);
 });
+
+test('chat: a message enrolled for its own entry is withdrawn by its key under that same enrollment; one naming another entry is refused', () => {
+  const records = JSON.stringify({ contract: 'shychat-records-v1',
+    period: { period_id: 'vault', domain_type: 'shychat', start_time: 1, status: 'open', created_at: 1 }, submissions: [], participants: [] });
+  const scope = 'shychat/chat/vault';
+  const build = (snapshot, submissions) => buildTwoListRelease({ core: 'chat', tenant: 'shychat', snapshot, submissions, authorityPublicKey: enclave.publicKey, beacons });
+  let names = null; // the entry id the next enrollment names (null: the envelope's own)
+  const alice = participant('alice', scope, scope, { entry: (own) => names ?? own });
+  const release = build({ records, records_root: recordsRoot('shychat', 'vault', records) }, [alice.envelope('submit', { sealed: 'm1' })]);
+  const sent = release.submissions[0].submission_id;
+  const after = snapshotOf(release.submissions, release.participants);
+  const asChat = { records: after.records.replaceAll('shystore', 'shychat') };
+  asChat.records_root = recordsRoot('shychat', 'vault', asChat.records);
+  names = sha('another entry');
+  assert.throws(() => build(asChat, [alice.envelope('withdraw', null, { old_submission_id: sent })]), /enrollment authority/);
+  names = sent; // the message's own enrollment, kept with its key
+  const gone = build(asChat, [alice.envelope('withdraw', null, { old_submission_id: sent })]);
+  assert.equal(gone.submissions.length, 0);
+  assert.equal(gone.participants.length, 0);
+});

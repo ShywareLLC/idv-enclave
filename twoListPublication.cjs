@@ -120,9 +120,11 @@ function buildTwoListRelease({ core, tenant, snapshot, submissions, authorityPub
       const message = deviceMessage(op, data.submission_nonce, scope, payloadJSON);
       if (!pq.verify(pq.publicKeyFromHex(data.device_pub_key), message, data.device_sig)) fail('Invalid device signature');
       const id = sha256(Buffer.concat([Buffer.from(data.beacon_block_hash, 'hex'), Buffer.from(data.submission_nonce, 'hex')]));
-      // A per-entry enrollment names this submission's own id (and no other).
+      // A per-entry enrollment names its entry: a new submission's own id, or,
+      // for a withdraw or replace, the entry it acts on (enrolled for this key).
+      const entryId = (op === 'withdraw' || op === 'replace') && hex32(data.old_submission_id) ? data.old_submission_id : id;
       const enrolled = (suffix) => pq.verify(authorityPublicKey, crypto.createHash('sha256').update(data.device_pub_key + scope + data.identity_hash + suffix).digest(), data.idv_attestation_sig);
-      if (!((spec.entry && enrolled(':entry:' + id)) || (spec.entry !== 'required' && enrolled('')))) fail('Invalid enrollment authority signature');
+      if (!((spec.entry && enrolled(':entry:' + entryId)) || (spec.entry !== 'required' && enrolled('')))) fail('Invalid enrollment authority signature');
       const owner = ownerHash(data.device_pub_key, scope);
       if (active.has(data.identity_hash)) fail('Restricted participant');
       if (op === 'submit') {
