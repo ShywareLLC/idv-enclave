@@ -140,6 +140,17 @@ function checkAddress(address, tenant, ctx) {
 // ML-KEM-768 key. The ticket names the person only as a pseudonym keyed by
 // this enclave (the RA learns nothing it could match elsewhere).
 const WIRE_SCOPE = tenant => `${tenant}/notes/wire`;
+// The scopes a split key (enclave half + RA half) serves: a person's wire key,
+// or a store bucket's default sealer ("<tenant>/store/<bucket>/seal"). The
+// person, and so the half and the ticket's pseudonym, are per scope.
+const STORE_BUCKET = /^[A-Za-z0-9._:-]{1,128}$/;
+function splitKeyScope(tenant, scope) {
+  if (typeof scope !== 'string') return null;
+  if (scope === WIRE_SCOPE(tenant)) return scope;
+  const prefix = `${tenant}/store/`;
+  if (!scope.startsWith(prefix) || !scope.endsWith('/seal')) return null;
+  return STORE_BUCKET.test(scope.slice(prefix.length, -'/seal'.length)) ? scope : null;
+}
 const WIRE_TICKET_TTL_S = 300;
 const TICKET_CONTRACT = 'shynotes-wire-ticket-v1';
 
@@ -320,6 +331,6 @@ function signNotesRelease(release, privateKey) {
 }
 
 module.exports = {
-  RECEIVE_SCOPE, WIRE_SCOPE, wireHalf, wireTicket, ticketMessage, WIRE_TICKET_TTL_S, notesKeys, noteOwner, addressID, addressRequestMessage, issueAddress, checkAddress,
+  RECEIVE_SCOPE, WIRE_SCOPE, splitKeyScope, wireHalf, wireTicket, ticketMessage, WIRE_TICKET_TTL_S, notesKeys, noteOwner, addressID, addressRequestMessage, issueAddress, checkAddress,
   holderHash, outputsHash, transferMessage, notesMessage, amountKeys, maskAmount, noteID, buildNotesRelease, signNotesRelease, admissionFailureCode,
 };

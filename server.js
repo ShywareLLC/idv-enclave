@@ -1258,24 +1258,30 @@ async function admitNotes(req, res) {
   }
 }
 
-// POST /notes/wire {ledger, tenant, kem_pub, ...proof}: this enclave's half of
-// the person's wire key, and a ticket for the reconciling authority's half
-// (sealed by the RA to kem_pub, a one-time ML-KEM-768 key of the device). The
-// proof is the tenant's identity source for "<tenant>/notes/wire": an ID
-// token from its sign-in (identity.provider "none"), or a Didit device proof
-// (provider "didit", MAC'd for that scope). Served only over Oblivious HTTP:
-// the half never crosses a relay readable.
-app.post("/notes/wire", async (req, res) => {
+// POST /split-key {ledger, tenant, scope, kem_pub, ...proof}: a key split
+// between this enclave and the tenant's reconciling authority, so neither
+// alone holds it: this enclave's half, and a ticket for the RA's half (sealed
+// by the RA to kem_pub, a one-time ML-KEM-768 key of the device). The scope
+// says what the key is for (NOTES.splitKeyScope): "<tenant>/notes/wire" (a
+// person's wire key) or "<tenant>/store/<bucket>/seal" (a store's default
+// sealer: the device seals with it, the server keeps only ciphertext). The
+// proof is the tenant's identity source for that scope: an ID token from its
+// sign-in (identity.provider "none"), or a Didit device proof (provider
+// "didit", MAC'd for that scope). The half and the ticket's pseudonym are
+// keyed per scope. Served only over Oblivious HTTP: the half never crosses a
+// relay readable. POST /notes/wire is the same with the wire scope.
+async function splitKey(req, res, scopeOf) {
   res.set("Cache-Control", "no-store");
-  if (req.socket.localPort !== OHTTP_INNER_PORT) return res.status(403).json({ error: "Wire keys are served only over Oblivious HTTP", code: "sealed_only" });
+  if (req.socket.localPort !== OHTTP_INNER_PORT) return res.status(403).json({ error: "Split keys are served only over Oblivious HTTP", code: "sealed_only" });
   const { ledger, tenant, kem_pub: kemPub } = req.body || {};
   const rpc = TWO_LIST_LEDGERS[ledger];
-  if (!rpc || !TENANT_ID.test(String(tenant || ""))) return res.status(400).json({ error: "Invalid wire key request" });
+  if (!rpc || !TENANT_ID.test(String(tenant || ""))) return res.status(400).json({ error: "Invalid key request" });
+  const scope = scopeOf(tenant);
+  if (!scope) return res.status(400).json({ error: "This scope has no split key", code: "scope_refused" });
   let manifest;
   try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
   if (manifest === null) return res.status(404).json({ error: "Unknown tenant" });
   const hashes = require("./identityHash.cjs");
-  const scope = NOTES.WIRE_SCOPE(tenant);
   let person;
   if (manifest?.identity?.provider === "none") {
     const acct = await signedInAccount(req, res, tenant, ledger);
@@ -1287,14 +1293,16 @@ app.post("/notes/wire", async (req, res) => {
     if (!documentKey) return res.status(403).json({ error: "This device isn't enrolled with Didit for this tenant, or the request is stale", code: "device_not_enrolled" });
     person = hashes.identityHashOf(documentKey, scope);
   } else {
-    return res.status(403).json({ error: "This tenant's identity provider has no wire key", code: "scope_refused" });
+    return res.status(403).json({ error: "This tenant's identity provider has no split key", code: "scope_refused" });
   }
   try {
     return res.json({ half: NOTES.wireHalf(NOTES_CTX.keys, tenant, person), ticket: NOTES.wireTicket(NOTES_CTX.keys, tenant, person, kemPub, PRIVATE_KEY_OBJ) });
   } catch (error) {
     return res.status(400).json({ error: error.message });
   }
-});
+}
+app.post("/split-key", (req, res) => splitKey(req, res, (tenant) => NOTES.splitKeyScope(tenant, req.body?.scope)));
+app.post("/notes/wire", (req, res) => splitKey(req, res, NOTES.WIRE_SCOPE));
 
 // POST /notes/address {ledger, tenant, kem_pub, spend_pub, identity_hash,
 // idv_attestation_sig, proof}: a reusable receive address for a tenant whose
