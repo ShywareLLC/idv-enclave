@@ -316,6 +316,8 @@ test('wire key halves: the enclave half is fixed per person and tenant; the RA t
   assert.strictEqual(N.WIRE_SCOPE(TENANT), 'oneway/notes/wire');
   assert.strictEqual(N.splitKeyScope(TENANT, 'oneway/notes/wire'), 'oneway/notes/wire');
   assert.strictEqual(N.splitKeyScope(TENANT, 'oneway/store/vault-1/seal'), 'oneway/store/vault-1/seal');
+  assert.strictEqual(N.splitKeyScope(TENANT, 'oneway/mail/seal'), 'oneway/mail/seal', 'a mail account\'s owner key');
+  assert.strictEqual(N.splitKeyScope(TENANT, 'other/mail/seal'), null, 'only its own tenant\'s mail');
   for (const bad of ['oneway/store/vault-1', 'other/store/vault-1/seal', 'oneway/store//seal', 'oneway/store/a/b c/seal', 'oneway/voting/p/seal', undefined])
     assert.strictEqual(N.splitKeyScope(TENANT, bad), null, String(bad));
 

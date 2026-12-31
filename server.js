@@ -1263,8 +1263,10 @@ async function admitNotes(req, res) {
 // alone holds it: this enclave's half, and a ticket for the RA's half (sealed
 // by the RA to kem_pub, a one-time ML-KEM-768 key of the device). The scope
 // says what the key is for (NOTES.splitKeyScope): "<tenant>/notes/wire" (a
-// person's wire key) or "<tenant>/store/<bucket>/seal" (a store's default
-// sealer: the device seals with it, the server keeps only ciphertext). The
+// person's wire key), "<tenant>/store/<bucket>/seal" (a store's default
+// sealer: the device seals with it, the server keeps only ciphertext) or
+// "<tenant>/mail/seal" (a mail account's owner key: its mailboxes' keys are
+// derived from it on the device, with the account's passkey part). The
 // proof is the tenant's identity source for that scope: an ID token from its
 // sign-in (identity.provider "none"), or a Didit device proof (provider
 // "didit", MAC'd for that scope). The half and the ticket's pseudonym are

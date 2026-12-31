@@ -144,9 +144,11 @@ const WIRE_SCOPE = tenant => `${tenant}/notes/wire`;
 // or a store bucket's default sealer ("<tenant>/store/<bucket>/seal"). The
 // person, and so the half and the ticket's pseudonym, are per scope.
 const STORE_BUCKET = /^[A-Za-z0-9._:-]{1,128}$/;
+/** "<tenant>/mail/seal": a mail account's owner key (Keybox x Shyware mailboxes derive their keys from it on the device). */
+const MAIL_SEAL_SCOPE = (tenant) => `${tenant}/mail/seal`;
 function splitKeyScope(tenant, scope) {
   if (typeof scope !== 'string') return null;
-  if (scope === WIRE_SCOPE(tenant)) return scope;
+  if (scope === WIRE_SCOPE(tenant) || scope === MAIL_SEAL_SCOPE(tenant)) return scope;
   const prefix = `${tenant}/store/`;
   if (!scope.startsWith(prefix) || !scope.endsWith('/seal')) return null;
   return STORE_BUCKET.test(scope.slice(prefix.length, -'/seal'.length)) ? scope : null;
@@ -343,6 +345,6 @@ function signNotesRelease(release, privateKey) {
 }
 
 module.exports = {
-  RECEIVE_SCOPE, WIRE_SCOPE, splitKeyScope, dedicatedManifest, DEDICATED_LEDGERS, wireHalf, wireTicket, ticketMessage, WIRE_TICKET_TTL_S, notesKeys, noteOwner, addressID, addressRequestMessage, issueAddress, checkAddress,
+  RECEIVE_SCOPE, WIRE_SCOPE, MAIL_SEAL_SCOPE, splitKeyScope, dedicatedManifest, DEDICATED_LEDGERS, wireHalf, wireTicket, ticketMessage, WIRE_TICKET_TTL_S, notesKeys, noteOwner, addressID, addressRequestMessage, issueAddress, checkAddress,
   holderHash, outputsHash, transferMessage, notesMessage, amountKeys, maskAmount, noteID, buildNotesRelease, signNotesRelease, admissionFailureCode,
 };
