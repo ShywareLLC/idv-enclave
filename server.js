@@ -1274,12 +1274,12 @@ async function splitKey(req, res, scopeOf) {
   res.set("Cache-Control", "no-store");
   if (req.socket.localPort !== OHTTP_INNER_PORT) return res.status(403).json({ error: "Split keys are served only over Oblivious HTTP", code: "sealed_only" });
   const { ledger, tenant, kem_pub: kemPub } = req.body || {};
-  const rpc = TWO_LIST_LEDGERS[ledger];
-  if (!rpc || !TENANT_ID.test(String(tenant || ""))) return res.status(400).json({ error: "Invalid key request" });
+  const dedicated = NOTES.dedicatedManifest(ledger, tenant);
+  if ((!TWO_LIST_LEDGERS[ledger] && !dedicated) || !TENANT_ID.test(String(tenant || ""))) return res.status(400).json({ error: "Invalid key request" });
   const scope = scopeOf(tenant);
   if (!scope) return res.status(400).json({ error: "This scope has no split key", code: "scope_refused" });
-  let manifest;
-  try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
+  let manifest = dedicated;
+  if (!dedicated) { try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); } }
   if (manifest === null) return res.status(404).json({ error: "Unknown tenant" });
   const hashes = require("./identityHash.cjs");
   let person;

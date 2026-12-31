@@ -330,3 +330,11 @@ test('wire key halves: the enclave half is fixed per person and tenant; the RA t
   assert.ok(!pq.verify(enclave.publicKey, N.ticketMessage({ ...t, kem_pub: crypto.randomBytes(1184).toString('hex') }), t.sig), 'the ticket fixes the seal key');
   assert.throws(() => N.wireTicket(ctx.keys, TENANT, who, 'ab', enclave.privateKey), /receive key/);
 });
+
+test('a dedicated ledger declares its split-key tenant and provider (Thumbprint: didit)', () => {
+  assert.deepStrictEqual(N.dedicatedManifest('thumbprint', 'thumbprint'), { identity: { provider: 'didit' } });
+  assert.strictEqual(N.dedicatedManifest('thumbprint', 'oneway'), null);
+  assert.strictEqual(N.dedicatedManifest('community', 'thumbprint'), null);
+  assert.strictEqual(N.dedicatedManifest('__proto__', 'thumbprint'), null);
+  assert.strictEqual(N.splitKeyScope('thumbprint', 'thumbprint/store/solicitations/seal'), 'thumbprint/store/solicitations/seal');
+});

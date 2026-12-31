@@ -151,6 +151,18 @@ function splitKeyScope(tenant, scope) {
   if (!scope.startsWith(prefix) || !scope.endsWith('/seal')) return null;
   return STORE_BUCKET.test(scope.slice(prefix.length, -'/seal'.length)) ? scope : null;
 }
+// Ledgers that are one consumer's own chain, with no tenant registry to read a
+// manifest from: the split key's tenant and identity provider are declared
+// here (Thumbprint's shyconfig: identity.provider didit). A Thumbprint
+// account's split key (e.g. "thumbprint/store/solicitations/seal", its contact
+// card) is proven with its Didit device credential, and its RA half is held by
+// Thumbprint's server, the shyvoting RA.
+const DEDICATED_LEDGERS = Object.freeze({ thumbprint: Object.freeze({ tenant: 'thumbprint', provider: 'didit' }) });
+/** The declared manifest of a dedicated ledger's tenant, or null. */
+function dedicatedManifest(ledger, tenant) {
+  const d = Object.prototype.hasOwnProperty.call(DEDICATED_LEDGERS, ledger) ? DEDICATED_LEDGERS[ledger] : null;
+  return d && d.tenant === tenant ? { identity: { provider: d.provider } } : null;
+}
 const WIRE_TICKET_TTL_S = 300;
 const TICKET_CONTRACT = 'shynotes-wire-ticket-v1';
 
@@ -331,6 +343,6 @@ function signNotesRelease(release, privateKey) {
 }
 
 module.exports = {
-  RECEIVE_SCOPE, WIRE_SCOPE, splitKeyScope, wireHalf, wireTicket, ticketMessage, WIRE_TICKET_TTL_S, notesKeys, noteOwner, addressID, addressRequestMessage, issueAddress, checkAddress,
+  RECEIVE_SCOPE, WIRE_SCOPE, splitKeyScope, dedicatedManifest, DEDICATED_LEDGERS, wireHalf, wireTicket, ticketMessage, WIRE_TICKET_TTL_S, notesKeys, noteOwner, addressID, addressRequestMessage, issueAddress, checkAddress,
   holderHash, outputsHash, transferMessage, notesMessage, amountKeys, maskAmount, noteID, buildNotesRelease, signNotesRelease, admissionFailureCode,
 };
