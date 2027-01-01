@@ -1,5 +1,6 @@
 const crypto=require('node:crypto');
 const {createRecoveryApproval,approvedBiometricDecision}=require('./recoveryAuthorizations.cjs');
+const {signDeviceClear}=require('./deviceClear.cjs');
 const recoveryDeviceLabel=key=>key+'-freedom';
 const ownerHash=(key,poll)=>crypto.createHash('sha256').update('partition-migration-auth:'+key+':'+poll).digest('hex');
 async function streamBytes(stream,maximum){let chunks=[],size=0;for await(const chunk of stream){const b=Buffer.from(chunk);size+=b.length;if(size>maximum)throw Error('Provider record too large');chunks.push(b)}return Buffer.concat(chunks)}
@@ -75,9 +76,11 @@ function installVoteRecovery({app,db,authorize,checkDiditSession,documentIdentit
    if(!row||row.user_id!==user_id||row.enrollment_session_id!==enrollment_session_id||row.key_id!==key_id||Date.now()-row.created_at>15*60*1000)return res.status(428).json({error:'A fresh verification is required'});
    const decision=await checkDiditSession(session_id);
    if(!approvedBiometricDecision(decision)||extractFirebaseUidFromVendorData(decision)!==user_id)return res.status(403).json({error:'Verification did not pass'});
-   await identity(enrollment_session_id,user_id,'device-clear');
+   const person=(await identity(enrollment_session_id,user_id,'device-clear')).hash;
    db.prepare('DELETE FROM device_clear_sessions WHERE session_id=?').run(session_id);
-   return res.json({cleared:true});
+   // The same approval every config's clear carries (deviceClear.cjs): Thumbprint's RA
+   // co-signs it and the relay checks both signatures (core api/guard devicememory.go).
+   return res.json({cleared:true,approval:signDeviceClear({ledger:'thumbprint',tenant:'thumbprint',key_id,person},privateKey)});
   }catch{return res.status(503).json({error:'Verification is temporarily unavailable'})}
  });
  async function historicalTarget(verified,poll,enrollment,records){

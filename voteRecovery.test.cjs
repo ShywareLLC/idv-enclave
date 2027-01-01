@@ -70,13 +70,14 @@ test('existing recovery registry gains labels without changing cryptographic fie
 
 test('a fresh portrait-matched scan clears one blocked device key, once', async()=>{
  const db=new Database(':memory:');
+ const signer=crypto.generateKeyPairSync('ml-dsa-65').privateKey;
  db.exec('CREATE TABLE consumed_sessions(session_id TEXT,voter_pub_key TEXT,poll_id TEXT)');
  const handlers=new Map();const app={post:(path,fn)=>handlers.set(path,fn)};
  let biometric={status:'Approved',vendor_data:'alice'};
  const initial={status:'Approved',vendor_data:'alice',id_verification:{portrait_image:'https://provider.test/portrait'}};
  installVoteRecovery({app,db,authorize:()=>true,checkDiditSession:async id=>id==='enrollment'?initial:biometric,
   documentIdentityHash:()=>'3'.repeat(64),extractFirebaseUidFromVendorData:d=>d.vendor_data,relayBaseURL:'https://relay.test',
-  getApiKey:()=>'test-key',privateKey:crypto.generateKeyPairSync('ml-dsa-65').privateKey,workflowID:'biometric-workflow'});
+  getApiKey:()=>'test-key',privateKey:signer,workflowID:'biometric-workflow'});
  const originalFetch=global.fetch;
  global.fetch=async(url,options)=>{
   if(url==='https://provider.test/portrait')return new Response('reference-image');
@@ -96,7 +97,11 @@ test('a fresh portrait-matched scan clears one blocked device key, once', async(
   assert.equal((await invoke('/recovery/device/clear',{...input,key_id:key.replace('A','B')})).code,428,'the scan clears only the key it started for');
   assert.equal((await invoke('/recovery/device/clear',{...input,user_id:'mallory'})).code,428);
   const cleared=await invoke('/recovery/device/clear',input);
-  assert.equal(cleared.code,200);assert.deepEqual(cleared.data,{cleared:true});
+  assert.equal(cleared.code,200);assert.equal(cleared.data.cleared,true);
+  const a=cleared.data.approval;
+  assert.deepEqual([a.contract,a.ledger,a.tenant,a.key_id,a.person],['shyware-device-clear-v1','thumbprint','thumbprint',key,'3'.repeat(64)]);
+  const {deviceClearMessage}=require('./deviceClear.cjs');
+  assert.ok(crypto.verify(null,deviceClearMessage(a),crypto.createPublicKey(signer),Buffer.from(a.sig,'base64')),'signed by the enclave, for the RA to co-sign');
   assert.equal((await invoke('/recovery/device/clear',input)).code,428,'one scan, one clear');
  }finally{global.fetch=originalFetch;db.close()}
 });

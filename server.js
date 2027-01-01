@@ -1585,9 +1585,7 @@ app.post("/attest/tenant/clear", async (req, res) => {
   } else {
     return res.status(403).json({ error: "This tenant's identity can't clear a device here", code: "scope_refused" });
   }
-  const approval = { contract: "shyware-device-clear-v1", ledger, tenant, key_id, person, expires_at: Math.floor(Date.now() / 1000) + 180 };
-  const msg = require("./deviceClear.cjs").deviceClearMessage(approval);
-  return res.json({ approval: { ...approval, sig: crypto.sign(null, msg, PRIVATE_KEY_OBJ).toString("base64") } });
+  return res.json({ approval: require("./deviceClear.cjs").signDeviceClear({ ledger, tenant, key_id, person }, PRIVATE_KEY_OBJ) });
 });
 
 // POST /recovery/tenant/authorize -- a tenant's recovery write, after an erase
