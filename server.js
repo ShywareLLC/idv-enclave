@@ -300,6 +300,8 @@ async function isPollOpen(pollId) {
 const PUBLICATION_ADMISSION_SECRET = process.env.PUBLICATION_ADMISSION_SECRET;
 
 const app = express();
+// The co-located device authority, byte for byte, ahead of the JSON parser.
+{ const p = require("./deviceAuthorityProxy.cjs").deviceAuthorityProxy(process.env.DEVICE_AUTHORITY_URL); if (p) app.use(p); }
 app.use(express.json({ limit: "2mb" }));
 app.use(require("./browserCors.cjs").browserCors);
 
