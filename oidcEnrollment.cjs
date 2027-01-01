@@ -80,7 +80,9 @@ function enrollAccount({ scope, device_pub_key, message_nonce }, { issuer, sub }
   if (chat ? !/^[0-9a-f]{64}$/.test(message_nonce || '') : message_nonce !== undefined) throw new Error(chat ? 'A conversation enrolls one message, a channel one stream: message_nonce (32-byte hex) is required' : 'message_nonce is only for chat and cam');
   const identityHash = accountIdentityHash(issuer, sub, scope, chat ? message_nonce : undefined);
   const message = require('./separatedPublication.cjs').enrollmentMessage(device_pub_key, scope, identityHash, weight, chat ? message_nonce : undefined);
-  return { identity_hash: identityHash, idv_attestation_sig: crypto.sign(null, message, privateKey).toString('base64'), ...(weight === undefined ? {} : { weight }) };
+  return { identity_hash: identityHash, idv_attestation_sig: crypto.sign(null, message, privateKey).toString('base64'), ...(weight === undefined ? {} : { weight }),
+    // A registration also says whose account it is (accountBinding.cjs), for browser approvals.
+    ...require('./accountBinding.cjs').accountBinding(scope, identityHash, sub, privateKey) };
 }
 
 // Each issuer's keys, from its discovery document, cached for their max-age

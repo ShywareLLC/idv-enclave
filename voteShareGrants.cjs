@@ -354,7 +354,9 @@ function installVoteShareRoutes(app, { db, privateKey, checkDiditSession, fireba
     // or which: identity_hash next to voter_pub_key would let anyone reading
     // the bucket match a person to their ballot's public ownership hash.
     await logAttest({ timestamp, poll_id, outcome: "signed", httpStatus: 200 });
-    return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, poll_id });
+    const { accountBinding, diditUid } = require("./accountBinding.cjs");
+    return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, poll_id,
+      ...accountBinding(poll_id, identityHash, diditUid(user_id), privateKey) });
   });
 }
 
