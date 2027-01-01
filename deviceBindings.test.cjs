@@ -39,10 +39,10 @@ test("only the ledger's relay key, for the named op, in time", () => {
 test("one binding per key; status follows the ledger; a trip suspends the bound leaf", () => {
   const db = new Database(":memory:");
   const store = B.install(db);
-  const C = "1".repeat(64), D = "2".repeat(64);
-  assert.equal(store.bind("community", "keybox", KEY, C), true);
-  assert.equal(store.bind("community", "keybox", KEY, C), true, "binding again is a no-op");
-  assert.equal(store.bind("community", "keybox", KEY, D), false, "a key binds to one registration");
+  const C = "1".repeat(64), D = "2".repeat(64), MC = "3".repeat(64);
+  assert.equal(store.bind("community", "keybox", KEY, C, MC), true);
+  assert.equal(store.bind("community", "keybox", KEY, C, MC), true, "binding again is a no-op");
+  assert.equal(store.bind("community", "keybox", KEY, D, "5".repeat(64)), false, "a key binds to one registration");
   const binding = store.get("community", "keybox", KEY);
   let snapshot = { root: "a".repeat(64), leaves: [C, D], members: ["3".repeat(64), "4".repeat(64)] };
   assert.deepEqual(B.keyStatus(binding, snapshot), { bound: true, suspended: false, reinstated: false });
@@ -59,4 +59,23 @@ test("one binding per key; status follows the ledger; a trip suspends the bound 
   store.markReinstated("community", "keybox", [C]);
   snapshot = { root: "c".repeat(64), leaves: [C, D], members: snapshot.members };
   assert.deepEqual(B.keyStatus(store.get("community", "keybox", KEY), snapshot), { bound: true, suspended: false, reinstated: true });
+});
+
+test("a binding made while registering counts once its registration is published by the same person", () => {
+  const db = new Database(":memory:");
+  const store = B.install(db);
+  const C = "1".repeat(64), D = "2".repeat(64), mine = "3".repeat(64), theirs = "4".repeat(64);
+  assert.equal(store.bind("community", "keybox", KEY, C, mine, { published: false }), true);
+  const before = { root: "a".repeat(64), leaves: [], members: [] };
+  assert.deepEqual(B.keyStatus(store.get("community", "keybox", KEY), before), { bound: false, suspended: false, reinstated: false }, "pending: refused by the relay");
+  // The registration was refused: the key isn't stranded on a leaf that never lands.
+  assert.equal(store.bind("community", "keybox", KEY, D, mine, { published: B.published(store.get("community", "keybox", KEY), before) }), true);
+  const after = { root: "b".repeat(64), leaves: [D], members: [mine] };
+  assert.deepEqual(B.keyStatus(store.get("community", "keybox", KEY), after), { bound: true, suspended: false, reinstated: false });
+  // Published, it can't be moved.
+  assert.equal(store.bind("community", "keybox", KEY, C, mine, { published: B.published(store.get("community", "keybox", KEY), after) }), false);
+  // A key bound to someone else's leaf never counts.
+  const OTHER = "other-key-0123456789";
+  store.bind("community", "keybox", OTHER, D, theirs, { published: false });
+  assert.deepEqual(B.keyStatus(store.get("community", "keybox", OTHER), after), { bound: false, suspended: false, reinstated: false });
 });

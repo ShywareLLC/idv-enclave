@@ -9,8 +9,12 @@
 //   1. the relay signs a key token for an attested key it already knows
 //      {contract, op: "key", ledger, tenant, key_id, expires_at};
 //   2. the device sends the token, its leaf's commitment and its identity
-//      proof here over OHTTP (POST /membership/bind); the relay never sees
-//      the commitment next to the key;
+//      proof here over OHTTP (POST /membership/bind) as part of registering,
+//      before the registration is published; the relay never sees the
+//      commitment next to the key. The binding counts once the registration
+//      is published with the binder's own identity hash for that leaf, and
+//      until then the relay refuses the key (it is admitted only once it can
+//      be suspended on chain);
 //   3. when the key trips, the relay asks POST /membership/device-suspend
 //      {op: "suspend", key_id, reason} and broadcasts the gate-signed tx 17
 //      it gets back; POST /membership/key-status {op: "status", key_id} says
@@ -62,16 +66,27 @@ function install(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS device_bindings (
     ledger TEXT NOT NULL, tenant TEXT NOT NULL, key_id TEXT NOT NULL, commitment TEXT NOT NULL,
     created_at TEXT NOT NULL, reinstated_at TEXT, PRIMARY KEY (ledger, tenant, key_id))`);
-  const get = db.prepare("SELECT commitment, reinstated_at FROM device_bindings WHERE ledger = ? AND tenant = ? AND key_id = ?");
-  const put = db.prepare("INSERT OR IGNORE INTO device_bindings (ledger, tenant, key_id, commitment, created_at) VALUES (?, ?, ?, ?, ?)");
+  // member: memberOf(commitment) for the person who bound it, the identity hash
+  // their registration of that leaf carries.
+  if (!db.prepare("PRAGMA table_info(device_bindings)").all().some((c) => c.name === "member")) {
+    db.exec("ALTER TABLE device_bindings ADD COLUMN member TEXT");
+  }
+  const get = db.prepare("SELECT commitment, member, reinstated_at FROM device_bindings WHERE ledger = ? AND tenant = ? AND key_id = ?");
+  const put = db.prepare("INSERT OR IGNORE INTO device_bindings (ledger, tenant, key_id, commitment, member, created_at) VALUES (?, ?, ?, ?, ?, ?)");
+  const replace = db.prepare("UPDATE device_bindings SET commitment = ?, member = ?, created_at = ?, reinstated_at = NULL WHERE ledger = ? AND tenant = ? AND key_id = ?");
   const reinstated = db.prepare("UPDATE device_bindings SET reinstated_at = ? WHERE ledger = ? AND tenant = ? AND commitment = ?");
   return {
     get: (ledger, tenant, keyId) => get.get(ledger, tenant, keyId) || null,
     // One binding per key; a device's leaf may carry several keys (a reinstall).
-    bind(ledger, tenant, keyId, commitment, now = new Date()) {
-      put.run(ledger, tenant, keyId, commitment, now.toISOString());
+    // A binding whose registration isn't published yet (published === false)
+    // may be replaced, so a refused registration never strands the key.
+    bind(ledger, tenant, keyId, commitment, member, { published = true } = {}, now = new Date()) {
+      put.run(ledger, tenant, keyId, commitment, member, now.toISOString());
       const row = get.get(ledger, tenant, keyId);
-      return row.commitment === commitment;
+      if (row.commitment === commitment && (row.member || member) === member) return true;
+      if (published) return false;
+      replace.run(commitment, member, now.toISOString(), ledger, tenant, keyId);
+      return true;
     },
     markReinstated(ledger, tenant, commitments, now = new Date()) {
       for (const c of commitments) reinstated.run(now.toISOString(), ledger, tenant, c);
@@ -79,13 +94,23 @@ function install(db) {
   };
 }
 
-// The key's state as the relay needs it: bound to a registered leaf, that
+// Whether a binding's registration is published: its leaf is registered and
+// the registry lists the binder's identity hash for it (a binding made for
+// someone else's leaf never counts).
+function published(binding, snapshot) {
+  if (!binding) return false;
+  const registered = (snapshot?.leaves || []).includes(binding.commitment) || (snapshot?.suspended || []).includes(binding.commitment);
+  return registered && (!binding.member || (snapshot?.members || []).includes(binding.member));
+}
+
+// The key's state as the relay needs it: bound to its published leaf, that
 // leaf suspended, and reinstated since its binding (the tripwire then leaves a
-// false positive alone).
+// false positive alone). A binding whose registration isn't published yet is
+// not bound: the relay refuses the key until it is.
 function keyStatus(binding, snapshot) {
-  if (!binding) return { bound: false, suspended: false, reinstated: false };
+  if (!published(binding, snapshot)) return { bound: false, suspended: false, reinstated: false };
   const suspended = (snapshot?.suspended || []).includes(binding.commitment);
   return { bound: true, suspended, reinstated: !suspended && Boolean(binding.reinstated_at) };
 }
 
-module.exports = { CONTRACT, DEVICE_REASONS, KEY_TOKEN_TTL_S, relayKeys, relayStatement, install, keyStatus };
+module.exports = { CONTRACT, DEVICE_REASONS, KEY_TOKEN_TTL_S, relayKeys, relayStatement, install, published, keyStatus };

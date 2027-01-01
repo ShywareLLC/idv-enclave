@@ -1986,11 +1986,16 @@ function relayStatementOr(res, body, op) {
 // POST /membership/bind {ledger, tenant, commitment, key_token, key_token_sig, ...proof}
 // over OHTTP: the device ties its App Attest key (the relay's signed key
 // token) to its own registry leaf (the person's proof, as for suspending).
-// One binding per key; the relay never learns the leaf.
+// Sent as part of registering, before the registration is published: the
+// binding records the identity hash this person's registration of the leaf
+// will carry, and counts only once the registry lists it (deviceBindings
+// published). Until then the relay refuses the key, so a registered device is
+// never left unbound. One binding per key; the relay never learns the leaf.
 app.post("/membership/bind", async (req, res) => {
   res.set("Cache-Control", "no-store");
   const { ledger, tenant, commitment } = req.body || {};
-  if (!knownRegistry(ledger, tenant) || !TENANT_ID.test(String(tenant || "")) || !/^[0-9a-f]{64}$/.test(String(commitment || ""))) return res.status(400).json({ error: "Invalid bind request" });
+  const M = require("./membershipPublication.cjs");
+  if (!knownRegistry(ledger, tenant) || !TENANT_ID.test(String(tenant || "")) || !M.canonicalCommitment(String(commitment || ""))) return res.status(400).json({ error: "Invalid bind request" });
   const token = relayStatementOr(res, { statement: req.body.key_token, sig: req.body.key_token_sig }, "key");
   if (!token) return;
   if (token.ledger !== ledger || token.tenant !== tenant) return res.status(403).json({ error: "The key token is for another app" });
@@ -1998,10 +2003,14 @@ app.post("/membership/bind", async (req, res) => {
   if (!memberOf) return;
   let snapshot;
   try { snapshot = await registrySnapshot(ledger, tenant); } catch (e) { return res.status(e.notFound ? 404 : 503).json({ error: "Registry unavailable" }); }
+  const member = memberOf(commitment);
   const registered = (snapshot.leaves || []).includes(commitment) || (snapshot.suspended || []).includes(commitment);
-  if (!registered || !(snapshot.members || []).includes(memberOf(commitment))) return res.status(404).json({ error: "That registration isn't yours", code: "not_owner" });
-  if (!deviceBindings.bind(ledger, tenant, token.key_id, commitment)) return res.status(409).json({ error: "This key is bound to another registration", code: "already_bound" });
-  return res.json({ bound: true });
+  if (registered && !(snapshot.members || []).includes(member)) return res.status(404).json({ error: "That registration isn't yours", code: "not_owner" });
+  const existing = deviceBindings.get(ledger, tenant, token.key_id);
+  if (!deviceBindings.bind(ledger, tenant, token.key_id, commitment, member, { published: DB_.published(existing, snapshot) })) {
+    return res.status(409).json({ error: "This key is bound to another registration", code: "already_bound" });
+  }
+  return res.json({ bound: registered, pending: !registered });
 });
 
 // POST /membership/key-status {statement, sig} (op "status"): the relay asks
@@ -2019,8 +2028,8 @@ app.post("/membership/key-status", async (req, res) => {
 // POST /membership/device-suspend {statement, sig} (op "suspend", reason
 // tripwire | fraud_metric | devicecheck): the relay's device memory tripped
 // on a key; the gate signs tx 17 for the leaf it is bound to, and the relay
-// broadcasts it. An unbound key: 404 {bound: false} (the relay keeps it
-// write-only itself).
+// broadcasts it. A key without a published binding: 404 {bound: false} (the
+// relay refuses it and keeps the trip until the binding counts).
 app.post("/membership/device-suspend", async (req, res) => {
   res.set("Cache-Control", "no-store");
   const s = relayStatementOr(res, req.body, "suspend");
@@ -2030,6 +2039,9 @@ app.post("/membership/device-suspend", async (req, res) => {
   const M = require("./membershipPublication.cjs");
   try {
     const snapshot = await registrySnapshot(s.ledger, s.tenant);
+    // Not published yet: the relay refuses the key anyway and keeps the trip
+    // until the binding counts, then moves it on chain.
+    if (!DB_.published(binding, snapshot)) return res.status(404).json({ bound: false });
     return res.json({ bound: true, tx: M.signMembershipSuspension(M.buildDeviceSuspension({ snapshot, commitment: binding.commitment, reason: s.reason }), PRIVATE_KEY_OBJ) });
   } catch (error) {
     if (error.message === "Already suspended") return res.json({ bound: true, suspended: true });
