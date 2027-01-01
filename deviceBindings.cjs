@@ -106,9 +106,13 @@ function published(binding, snapshot) {
 // The key's state as the relay needs it: bound to its published leaf, that
 // leaf suspended, and reinstated since its binding (the tripwire then leaves a
 // false positive alone). A binding whose registration isn't published yet is
-// not bound: the relay refuses the key until it is.
+// not bound: the relay refuses the key until it is, except for the one write
+// that publishes it (pending: a binding is recorded, naming no leaf here).
 function keyStatus(binding, snapshot) {
-  if (!published(binding, snapshot)) return { bound: false, suspended: false, reinstated: false };
+  if (!published(binding, snapshot)) {
+    const listed = binding && ((snapshot?.leaves || []).includes(binding.commitment) || (snapshot?.suspended || []).includes(binding.commitment));
+    return { bound: false, ...(binding && !listed ? { pending: true } : {}), suspended: false, reinstated: false };
+  }
   const suspended = (snapshot?.suspended || []).includes(binding.commitment);
   return { bound: true, suspended, reinstated: !suspended && Boolean(binding.reinstated_at) };
 }
