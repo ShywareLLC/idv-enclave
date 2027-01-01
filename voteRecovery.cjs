@@ -1,6 +1,6 @@
 const crypto=require('node:crypto');
 const {createRecoveryApproval,approvedBiometricDecision}=require('./recoveryAuthorizations.cjs');
-const {signDeviceClear}=require('./deviceClear.cjs');
+const {signDeviceReinstate}=require('./deviceReinstate.cjs');
 const recoveryDeviceLabel=key=>key+'-freedom';
 const ownerHash=(key,poll)=>crypto.createHash('sha256').update('partition-migration-auth:'+key+':'+poll).digest('hex');
 async function streamBytes(stream,maximum){let chunks=[],size=0;for await(const chunk of stream){const b=Buffer.from(chunk);size+=b.length;if(size>maximum)throw Error('Provider record too large');chunks.push(b)}return Buffer.concat(chunks)}
@@ -47,40 +47,42 @@ function installVoteRecovery({app,db,authorize,checkDiditSession,documentIdentit
   }
  });
 
- // Clearing a blocked device key. The relay blocks an App Attest key that
+ // Reinstating a suspended device key. The relay suspends an App Attest key that
  // shows tampering or serves more than one person (core services/attest
  // DeviceMemory); a fresh, portrait-matched scan of the account's own person
- // clears it. The key id only names what to clear: nothing here links it to
- // an identity hash, a poll or a ballot. Each scan clears one key, once.
- db.exec(`CREATE TABLE IF NOT EXISTS device_clear_sessions(session_id TEXT PRIMARY KEY,enrollment_session_id TEXT NOT NULL,key_id TEXT NOT NULL,user_id TEXT NOT NULL,created_at INTEGER NOT NULL)`);
+ // reinstates it. The key id only names what to reinstate: nothing here links it to
+ // an identity hash, a poll or a ballot. Each scan reinstates one key, once.
+ // Renamed in place from device_clear_sessions (its 15-minute rows carry over).
+ if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_clear_sessions'").get()&&!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='device_reinstate_sessions'").get())db.exec('ALTER TABLE device_clear_sessions RENAME TO device_reinstate_sessions');
+ db.exec(`CREATE TABLE IF NOT EXISTS device_reinstate_sessions(session_id TEXT PRIMARY KEY,enrollment_session_id TEXT NOT NULL,key_id TEXT NOT NULL,user_id TEXT NOT NULL,created_at INTEGER NOT NULL)`);
  const KEY_ID=/^[A-Za-z0-9+/=_-]{16,128}$/;
  app.post('/recovery/device/start',async(req,res)=>{
   if(!authorize(req))return res.status(401).json({error:'unauthorized'});
   const {user_id,enrollment_session_id,key_id}=req.body||{};
   if(!user_id||!enrollment_session_id||!KEY_ID.test(key_id||'')||!workflowID)return res.status(503).json({error:'Verification is unavailable'});
   try{
-   const session=await biometricSession(user_id,enrollment_session_id,'device-clear','device_clear');
-   db.prepare('DELETE FROM device_clear_sessions WHERE created_at < ?').run(Date.now()-15*60*1000);
-   db.prepare('INSERT INTO device_clear_sessions(session_id,enrollment_session_id,key_id,user_id,created_at) VALUES (?,?,?,?,?)').run(session.session_id,enrollment_session_id,key_id,user_id,Date.now());
+   const session=await biometricSession(user_id,enrollment_session_id,'device-reinstate','device_reinstate');
+   db.prepare('DELETE FROM device_reinstate_sessions WHERE created_at < ?').run(Date.now()-15*60*1000);
+   db.prepare('INSERT INTO device_reinstate_sessions(session_id,enrollment_session_id,key_id,user_id,created_at) VALUES (?,?,?,?,?)').run(session.session_id,enrollment_session_id,key_id,user_id,Date.now());
    res.json(session);
   }catch(error){
    if(error instanceof PortraitUnavailable)return res.status(409).json({error:'Enrollment portrait is unavailable; verify your identity again from Profile'});
    return res.status(503).json({error:'Verification is temporarily unavailable'});
   }
  });
- app.post('/recovery/device/clear',async(req,res)=>{
+ app.post('/recovery/device/reinstate',async(req,res)=>{
   if(!authorize(req))return res.status(401).json({error:'unauthorized'});
   const {user_id,session_id,enrollment_session_id,key_id}=req.body||{};
   try{
-   const row=db.prepare('SELECT * FROM device_clear_sessions WHERE session_id=?').get(session_id);
+   const row=db.prepare('SELECT * FROM device_reinstate_sessions WHERE session_id=?').get(session_id);
    if(!row||row.user_id!==user_id||row.enrollment_session_id!==enrollment_session_id||row.key_id!==key_id||Date.now()-row.created_at>15*60*1000)return res.status(428).json({error:'A fresh verification is required'});
    const decision=await checkDiditSession(session_id);
    if(!approvedBiometricDecision(decision)||extractFirebaseUidFromVendorData(decision)!==user_id)return res.status(403).json({error:'Verification did not pass'});
-   const person=(await identity(enrollment_session_id,user_id,'device-clear')).hash;
-   db.prepare('DELETE FROM device_clear_sessions WHERE session_id=?').run(session_id);
-   // The same approval every config's clear carries (deviceClear.cjs): Thumbprint's RA
+   const person=(await identity(enrollment_session_id,user_id,'device-reinstate')).hash;
+   db.prepare('DELETE FROM device_reinstate_sessions WHERE session_id=?').run(session_id);
+   // The same approval every config's reinstatement carries (deviceReinstate.cjs): Thumbprint's RA
    // co-signs it and the relay checks both signatures (core api/guard devicememory.go).
-   return res.json({cleared:true,approval:signDeviceClear({ledger:'thumbprint',tenant:'thumbprint',key_id,person},privateKey)});
+   return res.json({reinstated:true,approval:signDeviceReinstate({ledger:'thumbprint',tenant:'thumbprint',key_id,person},privateKey)});
   }catch{return res.status(503).json({error:'Verification is temporarily unavailable'})}
  });
  async function historicalTarget(verified,poll,enrollment,records){

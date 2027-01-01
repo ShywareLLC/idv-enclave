@@ -745,7 +745,7 @@ app.post("/voter-reveal/identity", async (req, res) => {
 // POST /device-secret/enroll -- right after Didit verification, the device
 // presents its session ONCE and gets a secret; the session is consumed.
 // POST /vote-share/attest-key -- the device proves it holds that secret and
-// the enclave vouches for its signing key; the device then signs each
+// the enclave reinstates for its signing key; the device then signs each
 // vote-share grant itself. A Didit session id alone can do neither.
 // See voteShareGrants.cjs.
 // Sign-in accounts (oidcEnrollment.cjs): each issuer's keys, cached; a
@@ -1079,16 +1079,16 @@ const recordOwner = (ledger, scope) => (identityHash, owner) => db.prepare("INSE
 // answers once the scope is deleted (nothing is erased at a pause).
 async function sweepTwoListOwners() {
   const scopes = db.prepare("SELECT DISTINCT ledger, scope FROM two_list_owners").all();
-  let cleared = 0;
+  let reinstated = 0;
   for (const { ledger, scope } of scopes) {
     const rpc = TWO_LIST_LEDGERS[ledger];
     const [tenant, core, id] = scope.split("/");
     if (!rpc || !id) continue;
     try { await ledgerQuery(rpc, `/${tenant}/${core}/deleted/${id}`); } catch { continue; } // not deleted, or unreachable
     db.prepare("DELETE FROM two_list_owners WHERE ledger=? AND scope=?").run(ledger, scope);
-    cleared++;
+    reinstated++;
   }
-  if (cleared) console.log(`two-list retention: erased owner records for ${cleared} deleted scope(s)`);
+  if (reinstated) console.log(`two-list retention: erased owner records for ${reinstated} deleted scope(s)`);
 }
 if (require.main === module) setInterval(() => sweepTwoListOwners().catch((e) => console.error("two-list retention error:", e.message)), 10 * 60 * 1000).unref();
 
@@ -1544,19 +1544,19 @@ app.post("/identus/attest", async (req, res) => {
   return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, signed_scope: s.signedScope, ...(weight === undefined ? {} : { weight }) });
 });
 
-// POST /attest/tenant/clear {ledger, tenant, key_id, ...proof} -- the identity
-// half of clearing a tenant app's blocked App Attest key (the community API's
-// POST /v1/<tenant>/attest/clear). The proof is the tenant's own identity
+// POST /attest/tenant/reinstate {ledger, tenant, key_id, ...proof} -- the identity
+// half of reinstating a tenant app's suspended App Attest key (the community API's
+// POST /v1/<tenant>/attest/reinstate). The proof is the tenant's own identity
 // check: the account's ID token on sign-in tenants (identity.provider "none"
 // with auth.oidc), or on Didit tenants a device credential enrolled in the
 // last 15 minutes (a fresh Didit scan; a browser a phone approved doesn't
-// count). Signs shyware-device-clear-v1 over {ledger, tenant, key_id, person,
-// expires_at} (person: the identity hash for <tenant>/devices/clear); the
+// count). Signs shyware-device-reinstate-v1 over {ledger, tenant, key_id, person,
+// expires_at} (person: the identity hash for <tenant>/devices/reinstate); the
 // tenant's reconciling authority co-signs and journals it, and the API needs
 // both. Nothing is stored here.
-const DEVICE_CLEAR_SCOPE = (tenant) => `${tenant}/devices/clear`;
-const DEVICE_CLEAR_FRESH_MS = 15 * 60 * 1000;
-app.post("/attest/tenant/clear", async (req, res) => {
+const DEVICE_REINSTATE_SCOPE = (tenant) => `${tenant}/devices/reinstate`;
+const DEVICE_REINSTATE_FRESH_MS = 15 * 60 * 1000;
+app.post("/attest/tenant/reinstate", async (req, res) => {
   res.set("Cache-Control", "no-store");
   const { ledger, tenant, key_id } = req.body || {};
   if (!TWO_LIST_LEDGERS[ledger] || !TENANT_ID.test(tenant || "") || typeof key_id !== "string" || !/^[A-Za-z0-9+/=_-]{16,128}$/.test(key_id)) {
@@ -1565,7 +1565,7 @@ app.post("/attest/tenant/clear", async (req, res) => {
   let manifest;
   try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
   if (manifest === null) return res.status(404).json({ error: "Unknown tenant" });
-  const scope = DEVICE_CLEAR_SCOPE(tenant);
+  const scope = DEVICE_REINSTATE_SCOPE(tenant);
   const ids = require("./identityHash.cjs");
   let person;
   if (manifest?.identity?.provider === "none") {
@@ -1573,19 +1573,19 @@ app.post("/attest/tenant/clear", async (req, res) => {
     if (!acct) return;
     person = ids.accountIdentityHashOf(acct.issuer, acct.sub, scope);
   } else if (manifest?.identity?.provider === "didit") {
-    if (req.body.scope !== scope) return res.status(400).json({ error: "The device proof must name this tenant's clear scope", code: "scope_refused" });
+    if (req.body.scope !== scope) return res.status(400).json({ error: "The device proof must name this tenant's reinstatement scope", code: "scope_refused" });
     const { tenantDevice } = require("./identusAdmission.cjs");
     const documentKey = tenantDevice(db, tenant, req.body);
     const row = documentKey && db.prepare("SELECT created_at, delegated_from FROM device_secrets WHERE device_id = ?").get(req.body.device_id);
     if (!documentKey || !row) return res.status(403).json({ error: "This device isn't enrolled with Didit for this tenant, or the request is stale", code: "device_not_enrolled" });
-    if (row.delegated_from || !(Date.now() - Date.parse(row.created_at) <= DEVICE_CLEAR_FRESH_MS)) {
+    if (row.delegated_from || !(Date.now() - Date.parse(row.created_at) <= DEVICE_REINSTATE_FRESH_MS)) {
       return res.status(428).json({ error: "A fresh verification is required", code: "fresh_scan_required" });
     }
     person = ids.identityHashOf(documentKey, scope);
   } else {
-    return res.status(403).json({ error: "This tenant's identity can't clear a device here", code: "scope_refused" });
+    return res.status(403).json({ error: "This tenant's identity can't reinstate a device here", code: "scope_refused" });
   }
-  return res.json({ approval: require("./deviceClear.cjs").signDeviceClear({ ledger, tenant, key_id, person }, PRIVATE_KEY_OBJ) });
+  return res.json({ approval: require("./deviceReinstate.cjs").signDeviceReinstate({ ledger, tenant, key_id, person }, PRIVATE_KEY_OBJ) });
 });
 
 // POST /recovery/tenant/authorize -- a tenant's recovery write, after an erase

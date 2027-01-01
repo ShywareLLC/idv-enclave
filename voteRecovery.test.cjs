@@ -68,7 +68,7 @@ test('existing recovery registry gains labels without changing cryptographic fie
  }finally{db.close()}
 });
 
-test('a fresh portrait-matched scan clears one blocked device key, once', async()=>{
+test('a fresh portrait-matched scan reinstates one suspended device key, once', async()=>{
  const db=new Database(':memory:');
  const signer=crypto.generateKeyPairSync('ml-dsa-65').privateKey;
  db.exec('CREATE TABLE consumed_sessions(session_id TEXT,voter_pub_key TEXT,poll_id TEXT)');
@@ -82,7 +82,7 @@ test('a fresh portrait-matched scan clears one blocked device key, once', async(
  global.fetch=async(url,options)=>{
   if(url==='https://provider.test/portrait')return new Response('reference-image');
   assert.equal(url,'https://verification.didit.me/v3/session/');
-  assert.equal(JSON.parse(JSON.parse(options.body).vendor_data).purpose,'device_clear');
+  assert.equal(JSON.parse(JSON.parse(options.body).vendor_data).purpose,'device_reinstate');
   return Response.json({session_id:'scan',url:'https://verify.didit.me/test'});
  };
  const invoke=async(path,body)=>{const r={code:200,data:null,status(c){this.code=c;return this},json(d){this.data=d;return this}};await handlers.get(path)({body},r);return r};
@@ -92,16 +92,16 @@ test('a fresh portrait-matched scan clears one blocked device key, once', async(
   const start=await invoke('/recovery/device/start',{user_id:'alice',enrollment_session_id:'enrollment',key_id:key});
   assert.equal(start.code,200);assert.equal(start.data.session_id,'scan');
   const input={user_id:'alice',session_id:'scan',enrollment_session_id:'enrollment',key_id:key};
-  assert.equal((await invoke('/recovery/device/clear',input)).code,403,'liveness and face match must pass');
+  assert.equal((await invoke('/recovery/device/reinstate',input)).code,403,'liveness and face match must pass');
   biometric={status:'Approved',vendor_data:'alice',liveness:{status:'Approved'},face_match:{status:'Approved'}};
-  assert.equal((await invoke('/recovery/device/clear',{...input,key_id:key.replace('A','B')})).code,428,'the scan clears only the key it started for');
-  assert.equal((await invoke('/recovery/device/clear',{...input,user_id:'mallory'})).code,428);
-  const cleared=await invoke('/recovery/device/clear',input);
-  assert.equal(cleared.code,200);assert.equal(cleared.data.cleared,true);
-  const a=cleared.data.approval;
-  assert.deepEqual([a.contract,a.ledger,a.tenant,a.key_id,a.person],['shyware-device-clear-v1','thumbprint','thumbprint',key,'3'.repeat(64)]);
-  const {deviceClearMessage}=require('./deviceClear.cjs');
-  assert.ok(crypto.verify(null,deviceClearMessage(a),crypto.createPublicKey(signer),Buffer.from(a.sig,'base64')),'signed by the enclave, for the RA to co-sign');
-  assert.equal((await invoke('/recovery/device/clear',input)).code,428,'one scan, one clear');
+  assert.equal((await invoke('/recovery/device/reinstate',{...input,key_id:key.replace('A','B')})).code,428,'the scan reinstates only the key it started for');
+  assert.equal((await invoke('/recovery/device/reinstate',{...input,user_id:'mallory'})).code,428);
+  const reinstated=await invoke('/recovery/device/reinstate',input);
+  assert.equal(reinstated.code,200);assert.equal(reinstated.data.reinstated,true);
+  const a=reinstated.data.approval;
+  assert.deepEqual([a.contract,a.ledger,a.tenant,a.key_id,a.person],['shyware-device-reinstate-v1','thumbprint','thumbprint',key,'3'.repeat(64)]);
+  const {deviceReinstateMessage}=require('./deviceReinstate.cjs');
+  assert.ok(crypto.verify(null,deviceReinstateMessage(a),crypto.createPublicKey(signer),Buffer.from(a.sig,'base64')),'signed by the enclave, for the RA to co-sign');
+  assert.equal((await invoke('/recovery/device/reinstate',input)).code,428,'one scan, one reinstatement');
  }finally{global.fetch=originalFetch;db.close()}
 });
