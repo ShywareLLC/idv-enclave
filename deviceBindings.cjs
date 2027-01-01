@@ -24,6 +24,11 @@
 // ML-DSA-65 key (DEVICE_MEMORY_KEYS="<ledger>=<public key hex>,...") over
 // sha256 of their exact bytes: requests {statement, sig} (base64), issued
 // within 120 s; key tokens valid at most 10 minutes.
+//
+// Roles (core embodiments/shyware/api role.go): the device authority, on this
+// VM, holds the DEVICE_MEMORY_KEYS key (key tokens, suspensions, status); the
+// ingress relay only asks a key's status, with its own key listed in
+// DEVICE_STATUS_KEYS ("<ledger>=<public key hex>,..."), which signs nothing else.
 const crypto = require("node:crypto");
 const pq = require("./pqKey.cjs");
 
@@ -33,11 +38,16 @@ const KEY_TOKEN_TTL_S = 600;
 const DEVICE_REASONS = new Set(["tripwire", "fraud_metric", "devicecheck"]);
 const KEY_ID = /^[A-Za-z0-9+/=_-]{16,128}$/;
 
-function relayKeys(env) {
-  return Object.fromEntries(String(env || "").split(",").map((e) => e.trim()).filter(Boolean).map((e) => {
+// {ledger: [{key, ops}]}: full keys (every op) and status-only keys.
+function relayKeys(env, statusEnv) {
+  const out = {};
+  const add = (list, ops) => String(list || "").split(",").map((e) => e.trim()).filter(Boolean).forEach((e) => {
     const i = e.indexOf("=");
-    return [e.slice(0, i), pq.publicKeyFromHex(e.slice(i + 1).toLowerCase())];
-  }));
+    (out[e.slice(0, i)] ||= []).push({ key: pq.publicKeyFromHex(e.slice(i + 1).toLowerCase()), ops });
+  });
+  add(env, null);
+  add(statusEnv, new Set(["status"]));
+  return out;
 }
 
 // A relay's signed statement, checked: the ledger's key signed these exact
@@ -45,12 +55,15 @@ function relayKeys(env) {
 function relayStatement(keys, raw, sigB64, op, now = Date.now()) {
   let s;
   try { s = JSON.parse(String(raw)); } catch { throw Object.assign(new Error("Invalid statement"), { status: 400 }); }
-  const key = keys[s?.ledger];
-  if (!key) throw Object.assign(new Error("No device memory key for this ledger"), { status: 403 });
+  const entries = keys[s?.ledger];
+  if (!entries) throw Object.assign(new Error("No device memory key for this ledger"), { status: 403 });
+  const allowed = (Array.isArray(entries) ? entries : [{ key: entries, ops: null }]).filter((e) => !e.ops || e.ops.has(op));
   if (s.contract !== CONTRACT || s.op !== op || typeof s.tenant !== "string" || !KEY_ID.test(String(s.key_id || ""))) {
     throw Object.assign(new Error("Invalid statement"), { status: 400 });
   }
-  if (!pq.verify(key, crypto.createHash("sha256").update(Buffer.from(String(raw))).digest(), Buffer.from(String(sigB64 || ""), "base64"))) {
+  const digest = crypto.createHash("sha256").update(Buffer.from(String(raw))).digest();
+  const sig = Buffer.from(String(sigB64 || ""), "base64");
+  if (!allowed.some((e) => pq.verify(e.key, digest, sig))) {
     throw Object.assign(new Error("Not the relay's statement"), { status: 403 });
   }
   const t = Math.floor(now / 1000);

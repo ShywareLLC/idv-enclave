@@ -1977,7 +1977,7 @@ app.post("/membership/reinstate", async (req, res) => {
 
 // -- Device memory on the registry (deviceBindings.cjs) ---------------------
 const DB_ = require("./deviceBindings.cjs");
-const DEVICE_MEMORY_KEYS = DB_.relayKeys(process.env.DEVICE_MEMORY_KEYS);
+const DEVICE_MEMORY_KEYS = DB_.relayKeys(process.env.DEVICE_MEMORY_KEYS, process.env.DEVICE_STATUS_KEYS);
 const deviceBindings = DB_.install(db);
 function relayStatementOr(res, body, op) {
   try { return DB_.relayStatement(DEVICE_MEMORY_KEYS, body?.statement, body?.sig, op); } catch (e) { res.status(e.status || 400).json({ error: e.message }); return null; }

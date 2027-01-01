@@ -79,3 +79,16 @@ test("a binding made while registering counts once its registration is published
   store.bind("community", "keybox", OTHER, D, theirs, { published: false });
   assert.deepEqual(B.keyStatus(store.get("community", "keybox", OTHER), after), { bound: false, suspended: false, reinstated: false }, "not pending either: that leaf is already someone else's");
 });
+
+test("the ingress's status key asks a key's status and signs nothing else", () => {
+  const ingress = crypto.generateKeyPairSync("ml-dsa-65");
+  const roleKeys = { community: [{ key: relay.publicKey, ops: null }, { key: ingress.publicKey, ops: new Set(["status"]) }] };
+  const status = sign({ contract: B.CONTRACT, op: "status", ledger: "community", tenant: "keybox", key_id: KEY, issued_at: t }, ingress.privateKey);
+  assert.equal(B.relayStatement(roleKeys, status.statement, status.sig, "status", now).key_id, KEY);
+  const suspend = sign({ contract: B.CONTRACT, op: "suspend", ledger: "community", tenant: "keybox", key_id: KEY, reason: "tripwire", issued_at: t }, ingress.privateKey);
+  assert.throws(() => B.relayStatement(roleKeys, suspend.statement, suspend.sig, "suspend", now), /Not the relay's statement/);
+  const token = sign({ contract: B.CONTRACT, op: "key", ledger: "community", tenant: "keybox", key_id: KEY, expires_at: t + 300 }, ingress.privateKey);
+  assert.throws(() => B.relayStatement(roleKeys, token.statement, token.sig, "key", now), /Not the relay's statement/);
+  const authority = sign({ contract: B.CONTRACT, op: "suspend", ledger: "community", tenant: "keybox", key_id: KEY, reason: "tripwire", issued_at: t });
+  assert.equal(B.relayStatement(roleKeys, authority.statement, authority.sig, "suspend", now).reason, "tripwire");
+});
