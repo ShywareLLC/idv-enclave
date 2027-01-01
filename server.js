@@ -1544,6 +1544,52 @@ app.post("/identus/attest", async (req, res) => {
   return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, signed_scope: s.signedScope, ...(weight === undefined ? {} : { weight }) });
 });
 
+// POST /attest/tenant/clear {ledger, tenant, key_id, ...proof} -- the identity
+// half of clearing a tenant app's blocked App Attest key (the community API's
+// POST /v1/<tenant>/attest/clear). The proof is the tenant's own identity
+// check: the account's ID token on sign-in tenants (identity.provider "none"
+// with auth.oidc), or on Didit tenants a device credential enrolled in the
+// last 15 minutes (a fresh Didit scan; a browser a phone approved doesn't
+// count). Signs shyware-device-clear-v1 over {ledger, tenant, key_id, person,
+// expires_at} (person: the identity hash for <tenant>/devices/clear); the
+// tenant's reconciling authority co-signs and journals it, and the API needs
+// both. Nothing is stored here.
+const DEVICE_CLEAR_SCOPE = (tenant) => `${tenant}/devices/clear`;
+const DEVICE_CLEAR_FRESH_MS = 15 * 60 * 1000;
+app.post("/attest/tenant/clear", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const { ledger, tenant, key_id } = req.body || {};
+  if (!TWO_LIST_LEDGERS[ledger] || !TENANT_ID.test(tenant || "") || typeof key_id !== "string" || !/^[A-Za-z0-9+/=_-]{16,128}$/.test(key_id)) {
+    return res.status(400).json({ error: "Invalid request" });
+  }
+  let manifest;
+  try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
+  if (manifest === null) return res.status(404).json({ error: "Unknown tenant" });
+  const scope = DEVICE_CLEAR_SCOPE(tenant);
+  const ids = require("./identityHash.cjs");
+  let person;
+  if (manifest?.identity?.provider === "none") {
+    const acct = await signedInAccount(req, res, tenant, ledger);
+    if (!acct) return;
+    person = ids.accountIdentityHashOf(acct.issuer, acct.sub, scope);
+  } else if (manifest?.identity?.provider === "didit") {
+    if (req.body.scope !== scope) return res.status(400).json({ error: "The device proof must name this tenant's clear scope", code: "scope_refused" });
+    const { tenantDevice } = require("./identusAdmission.cjs");
+    const documentKey = tenantDevice(db, tenant, req.body);
+    const row = documentKey && db.prepare("SELECT created_at, delegated_from FROM device_secrets WHERE device_id = ?").get(req.body.device_id);
+    if (!documentKey || !row) return res.status(403).json({ error: "This device isn't enrolled with Didit for this tenant, or the request is stale", code: "device_not_enrolled" });
+    if (row.delegated_from || !(Date.now() - Date.parse(row.created_at) <= DEVICE_CLEAR_FRESH_MS)) {
+      return res.status(428).json({ error: "A fresh verification is required", code: "fresh_scan_required" });
+    }
+    person = ids.identityHashOf(documentKey, scope);
+  } else {
+    return res.status(403).json({ error: "This tenant's identity can't clear a device here", code: "scope_refused" });
+  }
+  const approval = { contract: "shyware-device-clear-v1", ledger, tenant, key_id, person, expires_at: Math.floor(Date.now() / 1000) + 180 };
+  const msg = require("./deviceClear.cjs").deviceClearMessage(approval);
+  return res.json({ approval: { ...approval, sig: crypto.sign(null, msg, PRIVATE_KEY_OBJ).toString("base64") } });
+});
+
 // POST /recovery/tenant/authorize -- a tenant's recovery write, after an erase
 // lost the key that owns an entry. One route for every core: voting (a poll's
 // ballot update, Thumbprint's contract) and the two-list cores (store, chat: a
