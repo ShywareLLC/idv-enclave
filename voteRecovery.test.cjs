@@ -68,16 +68,17 @@ test('existing recovery registry gains labels without changing cryptographic fie
  }finally{db.close()}
 });
 
-test('a fresh portrait-matched scan reinstates one suspended device key, once', async()=>{
+test('a fresh portrait-matched scan reinstates the person\'s suspended registrations, once', async()=>{
  const db=new Database(':memory:');
- const signer=crypto.generateKeyPairSync('ml-dsa-65').privateKey;
  db.exec('CREATE TABLE consumed_sessions(session_id TEXT,voter_pub_key TEXT,poll_id TEXT)');
  const handlers=new Map();const app={post:(path,fn)=>handlers.set(path,fn)};
  let biometric={status:'Approved',vendor_data:'alice'};
  const initial={status:'Approved',vendor_data:'alice',id_verification:{portrait_image:'https://provider.test/portrait'}};
+ const asked=[];
  installVoteRecovery({app,db,authorize:()=>true,checkDiditSession:async id=>id==='enrollment'?initial:biometric,
-  documentIdentityHash:()=>'3'.repeat(64),extractFirebaseUidFromVendorData:d=>d.vendor_data,relayBaseURL:'https://relay.test',
-  getApiKey:()=>'test-key',privateKey:signer,workflowID:'biometric-workflow'});
+  documentIdentityHash:(d,scope)=>d===initial?'person:'+scope:'other',extractFirebaseUidFromVendorData:d=>d.vendor_data,relayBaseURL:'https://relay.test',
+  getApiKey:()=>'test-key',privateKey:null,workflowID:'biometric-workflow',
+  reinstateRegistry:async({documentHash,pick})=>{asked.push({hash:documentHash('~membership:c1'),picked:['c1','c2'].filter(pick)});return {reinstatement:{contract:'shyware-membership-reinstate-v1'},signature:'gate'}}});
  const originalFetch=global.fetch;
  global.fetch=async(url,options)=>{
   if(url==='https://provider.test/portrait')return new Response('reference-image');
@@ -86,22 +87,19 @@ test('a fresh portrait-matched scan reinstates one suspended device key, once', 
   return Response.json({session_id:'scan',url:'https://verify.didit.me/test'});
  };
  const invoke=async(path,body)=>{const r={code:200,data:null,status(c){this.code=c;return this},json(d){this.data=d;return this}};await handlers.get(path)({body},r);return r};
- const key='AbCdEf0123456789AbCdEf0123456789AbCdEf01234=';
+ const c1='1'.repeat(64);
  try{
-  assert.equal((await invoke('/recovery/device/start',{user_id:'alice',enrollment_session_id:'enrollment',key_id:'x'})).code,503,'a key id is required');
-  const start=await invoke('/recovery/device/start',{user_id:'alice',enrollment_session_id:'enrollment',key_id:key});
+  const start=await invoke('/recovery/device/start',{user_id:'alice',enrollment_session_id:'enrollment'});
   assert.equal(start.code,200);assert.equal(start.data.session_id,'scan');
-  const input={user_id:'alice',session_id:'scan',enrollment_session_id:'enrollment',key_id:key};
+  assert.equal(db.prepare('SELECT key_id FROM device_reinstate_sessions').get().key_id,'','no device key is kept with the scan');
+  const input={user_id:'alice',session_id:'scan',enrollment_session_id:'enrollment',reinstate:[c1]};
+  assert.equal((await invoke('/recovery/device/reinstate',{...input,reinstate:undefined})).code,400,'the person names what to reinstate');
   assert.equal((await invoke('/recovery/device/reinstate',input)).code,403,'liveness and face match must pass');
   biometric={status:'Approved',vendor_data:'alice',liveness:{status:'Approved'},face_match:{status:'Approved'}};
-  assert.equal((await invoke('/recovery/device/reinstate',{...input,key_id:key.replace('A','B')})).code,428,'the scan reinstates only the key it started for');
   assert.equal((await invoke('/recovery/device/reinstate',{...input,user_id:'mallory'})).code,428);
-  const reinstated=await invoke('/recovery/device/reinstate',input);
-  assert.equal(reinstated.code,200);assert.equal(reinstated.data.reinstated,true);
-  const a=reinstated.data.approval;
-  assert.deepEqual([a.contract,a.ledger,a.tenant,a.key_id,a.person],['shyware-device-reinstate-v1','thumbprint','thumbprint',key,'3'.repeat(64)]);
-  const {deviceReinstateMessage}=require('./deviceReinstate.cjs');
-  assert.ok(crypto.verify(null,deviceReinstateMessage(a),crypto.createPublicKey(signer),Buffer.from(a.sig,'base64')),'signed by the enclave, for the RA to co-sign');
+  const reinstated=await invoke('/recovery/device/reinstate',{...input,reinstate:['c1'.padEnd(64,'0')]});
+  assert.equal(reinstated.code,200);assert.equal(reinstated.data.signature,'gate');
+  assert.equal(asked[0].hash,'person:~membership:c1','the enrolled person\'s registration hashes');
   assert.equal((await invoke('/recovery/device/reinstate',input)).code,428,'one scan, one reinstatement');
  }finally{global.fetch=originalFetch;db.close()}
 });

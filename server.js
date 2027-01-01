@@ -880,7 +880,20 @@ require('./voteRecovery.cjs').installVoteRecovery({app, db,
  checkDiditSession, documentIdentityHash, extractFirebaseUidFromVendorData,
  relayBaseURL: RELAY_BASE_URL,
  getApiKey: () => diditApiKey, privateKey: PRIVATE_KEY_OBJ, workflowID: process.env.RECOVERY_BIOMETRIC_WORKFLOW_ID,
+ reinstateRegistry: reinstateThumbprintRegistry,
 });
+
+// After Thumbprint's portrait-matched scan (voteRecovery.cjs): the gate's
+// signature over the person's chosen suspended devices on Thumbprint's
+// registry (tx 19), for the relay's RA to co-sign. documentHash(scope) is the
+// scanned person's identity hash for a scope.
+async function reinstateThumbprintRegistry({ documentHash, pick }) {
+  const M = require("./membershipPublication.cjs");
+  const snapshot = await registrySnapshot(THUMBPRINT_REGISTRY, THUMBPRINT_REGISTRY);
+  const reinstatement = M.buildMembershipReinstatement({ snapshot, memberOf: (c) => documentHash(MEMBERSHIP_SCOPE + c), pick });
+  deviceBindings.markReinstated(THUMBPRINT_REGISTRY, THUMBPRINT_REGISTRY, reinstatement.commitments);
+  return M.signMembershipReinstatement(reinstatement, PRIVATE_KEY_OBJ);
+}
 
 app.post("/publication/admit", async (req, res) => {
   const auth = req.get("authorization") || "";
@@ -1817,16 +1830,48 @@ app.post("/entry/owner", async (req, res) => {
   return res.json({ statement: owned[0].statement, signature: owned[0].signature });
 });
 
+// Thumbprint's own chain keeps its member registry on the relay's ledger (core
+// domain/state membership.go, GET <relay>/membership); a shared ledger's
+// tenants in their members core (/<tenant>/members/registry).
+const THUMBPRINT_REGISTRY = "thumbprint";
+const MEMBERSHIP_SCOPE = "~membership:";
+function isThumbprintRegistry(ledger, tenant) {
+  return ledger === THUMBPRINT_REGISTRY && tenant === THUMBPRINT_REGISTRY && Boolean(RELAY_BASE_URL);
+}
+function knownRegistry(ledger, tenant) {
+  return isThumbprintRegistry(ledger, tenant) || Boolean(TWO_LIST_LEDGERS[ledger]);
+}
+async function registrySnapshot(ledger, tenant) {
+  if (isThumbprintRegistry(ledger, tenant)) {
+    const r = await fetch(RELAY_BASE_URL.replace(/\/$/, "") + "/membership", { signal: AbortSignal.timeout(10000) });
+    if (!r.ok) throw Object.assign(new Error("Registry unavailable"), { notFound: r.status === 404 });
+    return r.json();
+  }
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  if (!rpc) throw Object.assign(new Error("Unknown ledger"), { notFound: true });
+  return ledgerQuery(rpc, `/${tenant}/members/registry`);
+}
+
 // The person behind a registry request, by the tenant's identity source, as
 // for registering: an ID token from its sign-in (provider "none") or a Didit
 // device proof. Returns memberOf(C), the identity hash the person's
 // registration of C carries ("<tenant>/membership/<C>"), or null after
 // answering. Only this enclave can tell which registrations are a person's.
 async function registryPerson(req, res, ledger, tenant, { fresh = false } = {}) {
+  const hashes = require("./identityHash.cjs");
+  if (isThumbprintRegistry(ledger, tenant)) {
+    // Thumbprint's registrations carry identityHashOf(document, "~membership:<C>")
+    // (/attest for scope "~membership:<C>"), proven by the phone's Didit device
+    // secret; its reinstatement is the portrait-matched scan (/recovery/device/reinstate).
+    if (fresh) { res.status(403).json({ error: "Thumbprint reinstates devices after its portrait-matched scan", code: "portrait_scan_required" }); return null; }
+    const { provenDocument } = require("./identusAdmission.cjs");
+    const documentKey = provenDocument(db, { ...req.body, scope: `${MEMBERSHIP_SCOPE}registry` });
+    if (!documentKey) { res.status(403).json({ error: "This device isn't enrolled with Didit, or the request is stale", code: "device_not_enrolled" }); return null; }
+    return (c) => hashes.identityHashOf(documentKey, MEMBERSHIP_SCOPE + c);
+  }
   let manifest;
   try { manifest = await tenantManifest(ledger, tenant); } catch { res.status(503).json({ error: "Ledger unavailable" }); return null; }
   if (manifest === null) { res.status(404).json({ error: "Unknown tenant" }); return null; }
-  const hashes = require("./identityHash.cjs");
   const scopeOf = (c) => `${tenant}/membership/${c}`;
   if (manifest?.identity?.provider === "none") {
     const acct = await signedInAccount(req, res, tenant, ledger);
@@ -1853,15 +1898,14 @@ async function registryPerson(req, res, ledger, tenant, { fresh = false } = {}) 
 function registryRequest(req, res, verb) {
   const { ledger, tenant, keep } = req.body || {};
   const chosen = req.body?.[verb];
-  const rpc = TWO_LIST_LEDGERS[ledger];
   const list = chosen !== undefined ? chosen : keep;
-  if (!rpc || !TENANT_ID.test(String(tenant || "")) || (chosen === undefined) === (keep === undefined) || !Array.isArray(list) || list.length > 256 ||
+  if (!knownRegistry(ledger, tenant) || !TENANT_ID.test(String(tenant || "")) || (chosen === undefined) === (keep === undefined) || !Array.isArray(list) || list.length > 256 ||
     list.some((c) => !/^[0-9a-f]{64}$/.test(String(c))) || (chosen !== undefined && !list.length)) {
     res.status(400).json({ error: `Invalid ${verb} request` });
     return null;
   }
   const set = new Set(list);
-  return { ledger, tenant, rpc, pick: (c) => (chosen !== undefined ? set.has(c) : !set.has(c)) };
+  return { ledger, tenant, pick: (c) => (chosen !== undefined ? set.has(c) : !set.has(c)) };
 }
 
 // POST /membership/suspend {ledger, tenant, suspend: [C] | keep: [C], ...proof}:
@@ -1877,7 +1921,7 @@ app.post("/membership/suspend", async (req, res) => {
   if (!memberOf) return;
   const M = require("./membershipPublication.cjs");
   try {
-    const snapshot = await ledgerQuery(r.rpc, `/${r.tenant}/members/registry`);
+    const snapshot = await registrySnapshot(r.ledger, r.tenant);
     return res.json(M.signMembershipSuspension(M.buildMembershipSuspension({ snapshot, memberOf, pick: r.pick, reason: "owner" }), PRIVATE_KEY_OBJ));
   } catch (error) {
     if (error.message === "Nothing to suspend") return res.status(404).json({ error: "None of these registrations are yours, or they're already suspended", code: "not_owner" });
@@ -1901,7 +1945,7 @@ app.post("/membership/reinstate", async (req, res) => {
   if (!memberOf) return;
   const M = require("./membershipPublication.cjs");
   try {
-    const snapshot = await ledgerQuery(r.rpc, `/${r.tenant}/members/registry`);
+    const snapshot = await registrySnapshot(r.ledger, r.tenant);
     const reinstatement = M.buildMembershipReinstatement({ snapshot, memberOf, pick: r.pick });
     deviceBindings.markReinstated(r.ledger, r.tenant, reinstatement.commitments);
     return res.json(M.signMembershipReinstatement(reinstatement, PRIVATE_KEY_OBJ));
@@ -1927,15 +1971,14 @@ function relayStatementOr(res, body, op) {
 app.post("/membership/bind", async (req, res) => {
   res.set("Cache-Control", "no-store");
   const { ledger, tenant, commitment } = req.body || {};
-  const rpc = TWO_LIST_LEDGERS[ledger];
-  if (!rpc || !TENANT_ID.test(String(tenant || "")) || !/^[0-9a-f]{64}$/.test(String(commitment || ""))) return res.status(400).json({ error: "Invalid bind request" });
+  if (!knownRegistry(ledger, tenant) || !TENANT_ID.test(String(tenant || "")) || !/^[0-9a-f]{64}$/.test(String(commitment || ""))) return res.status(400).json({ error: "Invalid bind request" });
   const token = relayStatementOr(res, { statement: req.body.key_token, sig: req.body.key_token_sig }, "key");
   if (!token) return;
   if (token.ledger !== ledger || token.tenant !== tenant) return res.status(403).json({ error: "The key token is for another app" });
   const memberOf = await registryPerson(req, res, ledger, tenant);
   if (!memberOf) return;
   let snapshot;
-  try { snapshot = await ledgerQuery(rpc, `/${tenant}/members/registry`); } catch (e) { return res.status(e.notFound ? 404 : 503).json({ error: "Registry unavailable" }); }
+  try { snapshot = await registrySnapshot(ledger, tenant); } catch (e) { return res.status(e.notFound ? 404 : 503).json({ error: "Registry unavailable" }); }
   const registered = (snapshot.leaves || []).includes(commitment) || (snapshot.suspended || []).includes(commitment);
   if (!registered || !(snapshot.members || []).includes(memberOf(commitment))) return res.status(404).json({ error: "That registration isn't yours", code: "not_owner" });
   if (!deviceBindings.bind(ledger, tenant, token.key_id, commitment)) return res.status(409).json({ error: "This key is bound to another registration", code: "already_bound" });
@@ -1948,10 +1991,9 @@ app.post("/membership/key-status", async (req, res) => {
   res.set("Cache-Control", "no-store");
   const s = relayStatementOr(res, req.body, "status");
   if (!s) return;
-  const rpc = TWO_LIST_LEDGERS[s.ledger];
   const binding = deviceBindings.get(s.ledger, s.tenant, s.key_id);
-  if (!binding || !rpc) return res.json(DB_.keyStatus(null));
-  try { return res.json(DB_.keyStatus(binding, await ledgerQuery(rpc, `/${s.tenant}/members/registry`))); }
+  if (!binding || !knownRegistry(s.ledger, s.tenant)) return res.json(DB_.keyStatus(null));
+  try { return res.json(DB_.keyStatus(binding, await registrySnapshot(s.ledger, s.tenant))); }
   catch (e) { return res.status(503).json({ error: "Registry unavailable" }); }
 });
 
@@ -1964,12 +2006,11 @@ app.post("/membership/device-suspend", async (req, res) => {
   res.set("Cache-Control", "no-store");
   const s = relayStatementOr(res, req.body, "suspend");
   if (!s) return;
-  const rpc = TWO_LIST_LEDGERS[s.ledger];
   const binding = deviceBindings.get(s.ledger, s.tenant, s.key_id);
-  if (!binding || !rpc) return res.status(404).json({ bound: false });
+  if (!binding || !knownRegistry(s.ledger, s.tenant)) return res.status(404).json({ bound: false });
   const M = require("./membershipPublication.cjs");
   try {
-    const snapshot = await ledgerQuery(rpc, `/${s.tenant}/members/registry`);
+    const snapshot = await registrySnapshot(s.ledger, s.tenant);
     return res.json({ bound: true, tx: M.signMembershipSuspension(M.buildDeviceSuspension({ snapshot, commitment: binding.commitment, reason: s.reason }), PRIVATE_KEY_OBJ) });
   } catch (error) {
     if (error.message === "Already suspended") return res.json({ bound: true, suspended: true });
