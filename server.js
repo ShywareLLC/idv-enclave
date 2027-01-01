@@ -590,6 +590,25 @@ app.post("/sign-poll-reopen", pollLifecycleRoute("reopen", (b) => {
 }));
 app.post("/sign-poll-delete", pollLifecycleRoute("delete", (b) => `shyware-poll-delete:v1:${b.poll_id}`));
 
+// POST /sign-relaunch {old_chain_id, final_height, final_block_hash, final_app_hash, new_chain_id}:
+// the operator's relaunch notice for Thumbprint's chain (relaunchNotice.cjs), with the same poll key
+// and the same shared-secret gate as the lifecycle acts, logged the same way. The witness checks the
+// head against the one it recorded; deploy/validator/relaunch-chain.sh takes the notice.
+app.post("/sign-relaunch", async (req, res) => {
+  const timestamp = new Date().toISOString();
+  const caller = { ip: req.get("cf-connecting-ip") || req.ip, directPeerIp: req.ip, cfRay: req.get("cf-ray") || null };
+  const authHeader = req.get("authorization") || "";
+  if (!timingSafeEqual(authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "", POLL_SIGNING_SHARED_SECRET)) {
+    await logPollCreateRequest({ timestamp, caller, action: "relaunch", outcome: "unauthorized", httpStatus: 401 });
+    return res.status(401).json({ error: "unauthorized" });
+  }
+  const notice = require("./relaunchNotice.cjs").signRelaunchNotice(req.body, POLL_KEY.privateKey);
+  if (!notice) return res.status(400).json({ error: "old_chain_id, final_height, final_block_hash, final_app_hash and a different new_chain_id are required" });
+  await logPollCreateRequest({ timestamp, caller, action: "relaunch", old_chain_id: notice.old_chain_id, final_height: notice.final_height,
+    new_chain_id: notice.new_chain_id, outcome: "signed", httpStatus: 200 });
+  res.json(notice);
+});
+
 // Same self-telemetry principle as logAttestRequest below -- this
 // service's own record of what it signed is the trusted vantage point, not
 // an external witness. Separate poll-create-requests/ prefix so this never
