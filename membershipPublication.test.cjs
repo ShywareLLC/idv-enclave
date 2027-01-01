@@ -86,7 +86,9 @@ test("a person suspends only their own registrations, chosen or all but one", ()
   assert.equal(s.contract, M.SUSPEND_CONTRACT);
   assert.equal(s.expected_root, snapshot.root);
   assert.deepEqual(s.commitments, [phone, tablet].sort());
-  assert.deepEqual(s.members, [who("alice")(phone), who("alice")(tablet)].sort());
+  assert.equal(s.reason, "owner");
+  assert.equal(s.members, undefined, "a suspension names no registration's identity hash");
+  assert.throws(() => M.buildMembershipSuspension({ snapshot, memberOf: who("alice"), pick: () => true, reason: "bored" }), /Unknown suspension reason/);
 
   // Bob's commitment, asked for by Alice, isn't hers: nothing to suspend.
   assert.throws(() => M.buildMembershipSuspension({ snapshot, memberOf: who("alice"), pick: (c) => c === bobs }), /Nothing to suspend/);
@@ -95,5 +97,28 @@ test("a person suspends only their own registrations, chosen or all but one", ()
   const signed = M.signMembershipSuspension(s, authority.privateKey);
   assert.equal(signed.type, 17);
   const message = crypto.createHash("sha256").update(M.SUSPEND_CONTRACT + "\0").update(JSON.stringify(signed.data)).digest();
+  assert.ok(crypto.verify(null, message, authority.publicKey, Buffer.from(signed.signature, "base64")));
+});
+
+test("suspended devices stay registered and come back only through a reinstatement", () => {
+  const who = (name) => (c) => crypto.createHash("sha256").update(`id:${name}\n${scope(c)}`).digest("hex");
+  const [laptop, phone, bobs] = ["laptop", "phone", "bob"].map(commitment);
+  // The ledger after Alice's phone tripped: the tree shows the suspended leaf.
+  const snapshot = { root: "e".repeat(64), leaves: [laptop, M.SUSPENDED_LEAF, bobs], suspended: [phone],
+    members: [who("alice")(laptop), who("alice")(phone), who("bob")(bobs)].sort() };
+
+  // Already suspended: a second suspension of it is nothing.
+  assert.throws(() => M.buildMembershipSuspension({ snapshot, memberOf: who("alice"), pick: (c) => c === phone, reason: "tripwire" }), /Nothing to suspend/);
+
+  // Only the person's own suspended devices are reinstated.
+  assert.throws(() => M.buildMembershipReinstatement({ snapshot, memberOf: who("bob"), pick: () => true }), /Nothing to reinstate/);
+  assert.throws(() => M.buildMembershipReinstatement({ snapshot, memberOf: who("alice"), pick: (c) => c === laptop }), /Nothing to reinstate/);
+  const r = M.buildMembershipReinstatement({ snapshot, memberOf: who("alice"), pick: () => true });
+  assert.deepEqual(r, { contract: M.REINSTATE_CONTRACT, expected_root: snapshot.root, commitments: [phone] });
+
+  // The gate's half; the RA co-signs the same message, as the chain checks.
+  const signed = M.signMembershipReinstatement(r, authority.privateKey);
+  const message = crypto.createHash("sha256").update(M.REINSTATE_CONTRACT + "\0").update(JSON.stringify(r)).digest();
+  assert.deepEqual(M.reinstatementMessage(JSON.stringify(r)), message);
   assert.ok(crypto.verify(null, message, authority.publicKey, Buffer.from(signed.signature, "base64")));
 });

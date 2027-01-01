@@ -22,8 +22,11 @@ const pq = require("./pqKey.cjs");
 const { enrollmentMessage } = require("./separatedPublication.cjs");
 
 const CONTRACT = "shyware-membership-release-v1";
-const SUSPEND_CONTRACT = "shyware-membership-suspend-v1";
+const SUSPEND_CONTRACT = "shyware-membership-suspend-v2";
+const REINSTATE_CONTRACT = "shyware-membership-reinstate-v1";
+const SUSPEND_REASONS = new Set(["owner", "tripwire", "fraud_metric", "devicecheck"]);
 const MAX = 256;
+const SUSPENDED_LEAF = "0".repeat(64);
 // KoalaBear's modulus: a commitment is 8 canonical field elements (u32 LE).
 const P = 0x7f000001;
 
@@ -68,7 +71,9 @@ function admissionFailureCode(error) {
 function buildMembershipRelease({ snapshot, submissions, authorityPublicKey, beacons, enrollmentScope }) {
   if (!snapshot || !hex32(snapshot.root) || !Array.isArray(snapshot.leaves) || !Array.isArray(snapshot.members)) fail("Invalid registry snapshot");
   if (!Array.isArray(submissions) || !submissions.length || submissions.length > MAX) fail("Invalid admission batch");
-  const leaves = new Set(snapshot.leaves);
+  // The tree shows a suspended device as the suspended leaf; its commitment
+  // is still registered.
+  const leaves = new Set([...snapshot.leaves, ...(snapshot.suspended || [])]);
   const members = new Set(snapshot.members);
   const commitments = [], newMembers = [];
   for (const [index, envelope] of submissions.entries()) {
@@ -91,22 +96,39 @@ function buildMembershipRelease({ snapshot, submissions, authorityPublicKey, bea
   return { contract: CONTRACT, expected_root: snapshot.root, commitments: commitments.sort(), members: newMembers.sort() };
 }
 
-// A suspension (core protocol/registry Suspend, tx 17): the person's chosen
-// registrations leave both lists. Only this enclave can tell which are theirs:
-// memberOf(C) is the identity hash the person's registration of C would carry
-// ("<tenant>/membership/<C>"), and a registration is theirs when the registry
-// lists both. pick(C) chooses among them (suspend these, or all but these).
-function buildMembershipSuspension({ snapshot, memberOf, pick }) {
+// A suspension (core protocol/registry Suspend, tx 17 v2): the chosen
+// devices stop counting until reinstated. Their commitments and their
+// registrations' identity hashes stay in both lists (count-match holds, and
+// no leaf is paired with its registration's identity hash on chain); the tree
+// shows each as the suspended leaf, so earlier roots stop counting.
+// Two triggers, one act: the person (reason "owner"; only this enclave can tell
+// which registrations are theirs: memberOf(C) is the identity hash the
+// person's registration of C would carry, "<tenant>/membership/<C>") or the
+// relay's device memory (tripwire, fraud_metric, devicecheck) for a key bound
+// here to a commitment. pick(C) chooses among the person's registrations.
+function registryCommitments(snapshot) {
   if (!snapshot || !hex32(snapshot.root) || !Array.isArray(snapshot.leaves) || !Array.isArray(snapshot.members)) fail("Invalid registry snapshot");
-  const members = new Set(snapshot.members);
-  const commitments = [], suspended = [];
-  for (const c of snapshot.leaves) {
-    const m = memberOf(c);
-    if (members.has(m) && pick(c)) { commitments.push(c); suspended.push(m); }
-  }
+  const suspended = new Set(snapshot.suspended || []);
+  const registered = snapshot.leaves.filter((c) => c !== SUSPENDED_LEAF).concat([...suspended]);
+  return { suspended, registered, members: new Set(snapshot.members) };
+}
+
+function buildMembershipSuspension({ snapshot, memberOf, pick, reason = "owner" }) {
+  if (!SUSPEND_REASONS.has(reason)) fail("Unknown suspension reason");
+  const { suspended, registered, members } = registryCommitments(snapshot);
+  const commitments = registered.filter((c) => !suspended.has(c) && members.has(memberOf(c)) && pick(c));
   if (!commitments.length) fail("Nothing to suspend");
   if (commitments.length > MAX) fail("Too many registrations at once");
-  return { contract: SUSPEND_CONTRACT, expected_root: snapshot.root, commitments: commitments.sort(), members: suspended.sort() };
+  return { contract: SUSPEND_CONTRACT, expected_root: snapshot.root, commitments: commitments.sort(), reason };
+}
+
+// The device-memory trigger: one bound leaf, the relay's reason.
+function buildDeviceSuspension({ snapshot, commitment, reason }) {
+  if (reason === "owner" || !SUSPEND_REASONS.has(reason)) fail("Unknown suspension reason");
+  const { suspended, registered } = registryCommitments(snapshot);
+  if (suspended.has(commitment)) fail("Already suspended");
+  if (!registered.includes(commitment)) fail("Not registered");
+  return { contract: SUSPEND_CONTRACT, expected_root: snapshot.root, commitments: [commitment], reason };
 }
 
 function signMembershipSuspension(suspension, privateKey) {
@@ -115,11 +137,34 @@ function signMembershipSuspension(suspension, privateKey) {
   return { type: 17, data: suspension, signature: crypto.sign(null, message, privateKey).toString("base64") };
 }
 
+// A reinstatement (core protocol/registry Reinstate, tx 19): after the
+// person's identity check, the gate signs their chosen suspended devices back;
+// the tenant's RA co-signs the same message (reinstatementMessage) and the
+// device posts {type: 19, data: {reinstatement, reconciliation_signature},
+// signature}. Neither party alone puts a device back.
+function reinstatementMessage(reinstatement) {
+  const data = typeof reinstatement === "string" ? reinstatement : JSON.stringify(reinstatement);
+  return crypto.createHash("sha256").update(REINSTATE_CONTRACT + "\0").update(data).digest();
+}
+
+function buildMembershipReinstatement({ snapshot, memberOf, pick }) {
+  const { suspended, members } = registryCommitments(snapshot);
+  const commitments = [...suspended].filter((c) => members.has(memberOf(c)) && pick(c));
+  if (!commitments.length) fail("Nothing to reinstate");
+  if (commitments.length > MAX) fail("Too many registrations at once");
+  return { contract: REINSTATE_CONTRACT, expected_root: snapshot.root, commitments: commitments.sort() };
+}
+
+function signMembershipReinstatement(reinstatement, privateKey) {
+  return { reinstatement, signature: crypto.sign(null, reinstatementMessage(reinstatement), privateKey).toString("base64") };
+}
+
 function signMembershipRelease(release, privateKey) {
   const data = JSON.stringify(release);
   const message = crypto.createHash("sha256").update(CONTRACT + "\0").update(data).digest();
   return { type: 16, data: release, signature: crypto.sign(null, message, privateKey).toString("base64") };
 }
 
-module.exports = { CONTRACT, SUSPEND_CONTRACT, registrationMessage, canonicalCommitment, buildMembershipRelease, signMembershipRelease,
-  buildMembershipSuspension, signMembershipSuspension, admissionFailureCode };
+module.exports = { CONTRACT, SUSPEND_CONTRACT, REINSTATE_CONTRACT, SUSPEND_REASONS, SUSPENDED_LEAF, registrationMessage, canonicalCommitment,
+  buildMembershipRelease, signMembershipRelease, buildMembershipSuspension, buildDeviceSuspension, signMembershipSuspension,
+  reinstatementMessage, buildMembershipReinstatement, signMembershipReinstatement, admissionFailureCode };

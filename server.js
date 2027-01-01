@@ -1544,49 +1544,11 @@ app.post("/identus/attest", async (req, res) => {
   return res.json({ idv_attestation_sig: signature.toString("hex"), identity_hash: identityHash, voter_pub_key, signed_scope: s.signedScope, ...(weight === undefined ? {} : { weight }) });
 });
 
-// POST /attest/tenant/reinstate {ledger, tenant, key_id, ...proof} -- the identity
-// half of reinstating a tenant app's suspended App Attest key (the community API's
-// POST /v1/<tenant>/attest/reinstate). The proof is the tenant's own identity
-// check: the account's ID token on sign-in tenants (identity.provider "none"
-// with auth.oidc), or on Didit tenants a device credential enrolled in the
-// last 15 minutes (a fresh Didit scan; a browser a phone approved doesn't
-// count). Signs shyware-device-reinstate-v1 over {ledger, tenant, key_id, person,
-// expires_at} (person: the identity hash for <tenant>/devices/reinstate); the
-// tenant's reconciling authority co-signs and journals it, and the API needs
-// both. Nothing is stored here.
-const DEVICE_REINSTATE_SCOPE = (tenant) => `${tenant}/devices/reinstate`;
+// A Didit tenant's reinstatement needs a device credential enrolled in the
+// last 15 minutes (a fresh scan): /membership/reinstate. The old per-key route
+// (/attest/tenant/reinstate) is gone: a suspended device is a suspended
+// registry leaf, reinstated on chain with the gate's and the RA's signatures.
 const DEVICE_REINSTATE_FRESH_MS = 15 * 60 * 1000;
-app.post("/attest/tenant/reinstate", async (req, res) => {
-  res.set("Cache-Control", "no-store");
-  const { ledger, tenant, key_id } = req.body || {};
-  if (!TWO_LIST_LEDGERS[ledger] || !TENANT_ID.test(tenant || "") || typeof key_id !== "string" || !/^[A-Za-z0-9+/=_-]{16,128}$/.test(key_id)) {
-    return res.status(400).json({ error: "Invalid request" });
-  }
-  let manifest;
-  try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
-  if (manifest === null) return res.status(404).json({ error: "Unknown tenant" });
-  const scope = DEVICE_REINSTATE_SCOPE(tenant);
-  const ids = require("./identityHash.cjs");
-  let person;
-  if (manifest?.identity?.provider === "none") {
-    const acct = await signedInAccount(req, res, tenant, ledger);
-    if (!acct) return;
-    person = ids.accountIdentityHashOf(acct.issuer, acct.sub, scope);
-  } else if (manifest?.identity?.provider === "didit") {
-    if (req.body.scope !== scope) return res.status(400).json({ error: "The device proof must name this tenant's reinstatement scope", code: "scope_refused" });
-    const { tenantDevice } = require("./identusAdmission.cjs");
-    const documentKey = tenantDevice(db, tenant, req.body);
-    const row = documentKey && db.prepare("SELECT created_at, delegated_from FROM device_secrets WHERE device_id = ?").get(req.body.device_id);
-    if (!documentKey || !row) return res.status(403).json({ error: "This device isn't enrolled with Didit for this tenant, or the request is stale", code: "device_not_enrolled" });
-    if (row.delegated_from || !(Date.now() - Date.parse(row.created_at) <= DEVICE_REINSTATE_FRESH_MS)) {
-      return res.status(428).json({ error: "A fresh verification is required", code: "fresh_scan_required" });
-    }
-    person = ids.identityHashOf(documentKey, scope);
-  } else {
-    return res.status(403).json({ error: "This tenant's identity can't reinstate a device here", code: "scope_refused" });
-  }
-  return res.json({ approval: require("./deviceReinstate.cjs").signDeviceReinstate({ ledger, tenant, key_id, person }, PRIVATE_KEY_OBJ) });
-});
 
 // POST /recovery/tenant/authorize -- a tenant's recovery write, after an erase
 // lost the key that owns an entry. One route for every core: voting (a poll's
@@ -1855,51 +1817,164 @@ app.post("/entry/owner", async (req, res) => {
   return res.json({ statement: owned[0].statement, signature: owned[0].signature });
 });
 
-// POST /membership/suspend {ledger, tenant, suspend: [C] | keep: [C], ...proof}:
-// a person suspends their own devices' privileges (core protocol/registry
-// Suspend, tx 17), e.g. every device but this one after a theft. The proof is
-// the tenant's identity source, as for registering: an ID token from its
-// sign-in (provider "none") or a Didit device proof. Only this enclave can
-// tell which registrations are the person's (each one's identity hash is over
-// "<tenant>/membership/<C>"); the signed tx goes back to the caller, who posts
-// it to /v1/<tenant>/members/tx. Registering a device again resumes it.
-app.post("/membership/suspend", async (req, res) => {
-  res.set("Cache-Control", "no-store");
-  const { ledger, tenant, suspend, keep } = req.body || {};
-  const rpc = TWO_LIST_LEDGERS[ledger];
-  const list = suspend !== undefined ? suspend : keep;
-  if (!rpc || !TENANT_ID.test(String(tenant || "")) || (suspend === undefined) === (keep === undefined) || !Array.isArray(list) || list.length > 256 ||
-    list.some((c) => !/^[0-9a-f]{64}$/.test(String(c))) || (suspend !== undefined && !list.length)) {
-    return res.status(400).json({ error: "Invalid suspension request" });
-  }
+// The person behind a registry request, by the tenant's identity source, as
+// for registering: an ID token from its sign-in (provider "none") or a Didit
+// device proof. Returns memberOf(C), the identity hash the person's
+// registration of C carries ("<tenant>/membership/<C>"), or null after
+// answering. Only this enclave can tell which registrations are a person's.
+async function registryPerson(req, res, ledger, tenant, { fresh = false } = {}) {
   let manifest;
-  try { manifest = await tenantManifest(ledger, tenant); } catch { return res.status(503).json({ error: "Ledger unavailable" }); }
-  if (manifest === null) return res.status(404).json({ error: "Unknown tenant" });
+  try { manifest = await tenantManifest(ledger, tenant); } catch { res.status(503).json({ error: "Ledger unavailable" }); return null; }
+  if (manifest === null) { res.status(404).json({ error: "Unknown tenant" }); return null; }
   const hashes = require("./identityHash.cjs");
   const scopeOf = (c) => `${tenant}/membership/${c}`;
-  let memberOf;
   if (manifest?.identity?.provider === "none") {
     const acct = await signedInAccount(req, res, tenant, ledger);
-    if (!acct) return;
-    memberOf = (c) => hashes.accountIdentityHashOf(acct.issuer, acct.sub, scopeOf(c));
-  } else if (manifest?.identity?.provider === "didit") {
+    if (!acct) return null;
+    return (c) => hashes.accountIdentityHashOf(acct.issuer, acct.sub, scopeOf(c));
+  }
+  if (manifest?.identity?.provider === "didit") {
     const { provenDocument } = require("./identusAdmission.cjs");
     const documentKey = provenDocument(db, { ...req.body, scope: `${tenant}/membership/registry` });
-    if (!documentKey) return res.status(403).json({ error: "This device isn't enrolled with Didit for this tenant, or the request is stale", code: "device_not_enrolled" });
-    memberOf = (c) => hashes.identityHashOf(documentKey, scopeOf(c));
-  } else {
-    return res.status(403).json({ error: "This tenant's identity provider has no device suspension", code: "scope_refused" });
+    if (!documentKey) { res.status(403).json({ error: "This device isn't enrolled with Didit for this tenant, or the request is stale", code: "device_not_enrolled" }); return null; }
+    // Reinstating needs a fresh scan: a suspended phone still holds its old
+    // credential, and a browser a phone approved doesn't count.
+    const row = fresh && db.prepare("SELECT created_at, delegated_from FROM device_secrets WHERE device_id = ?").get(req.body.device_id);
+    if (fresh && (!row || row.delegated_from || !(Date.now() - Date.parse(row.created_at) <= DEVICE_REINSTATE_FRESH_MS))) {
+      res.status(428).json({ error: "A fresh verification is required", code: "fresh_scan_required" });
+      return null;
+    }
+    return (c) => hashes.identityHashOf(documentKey, scopeOf(c));
   }
+  res.status(403).json({ error: "This tenant's identity provider has no device registry", code: "scope_refused" });
+  return null;
+}
+
+function registryRequest(req, res, verb) {
+  const { ledger, tenant, keep } = req.body || {};
+  const chosen = req.body?.[verb];
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  const list = chosen !== undefined ? chosen : keep;
+  if (!rpc || !TENANT_ID.test(String(tenant || "")) || (chosen === undefined) === (keep === undefined) || !Array.isArray(list) || list.length > 256 ||
+    list.some((c) => !/^[0-9a-f]{64}$/.test(String(c))) || (chosen !== undefined && !list.length)) {
+    res.status(400).json({ error: `Invalid ${verb} request` });
+    return null;
+  }
+  const set = new Set(list);
+  return { ledger, tenant, rpc, pick: (c) => (chosen !== undefined ? set.has(c) : !set.has(c)) };
+}
+
+// POST /membership/suspend {ledger, tenant, suspend: [C] | keep: [C], ...proof}:
+// a person suspends their own devices (core protocol/registry Suspend, tx 17,
+// reason "owner"), e.g. every device but this one after a theft. The signed
+// tx goes back to the caller, who posts it to /v1/<tenant>/members/tx. The
+// devices stay registered and count again after a reinstatement.
+app.post("/membership/suspend", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const r = registryRequest(req, res, "suspend");
+  if (!r) return;
+  const memberOf = await registryPerson(req, res, r.ledger, r.tenant);
+  if (!memberOf) return;
   const M = require("./membershipPublication.cjs");
-  const chosen = new Set(list);
   try {
-    const snapshot = await ledgerQuery(rpc, `/${tenant}/members/registry`);
-    const suspension = M.buildMembershipSuspension({ snapshot, memberOf, pick: (c) => (suspend !== undefined ? chosen.has(c) : !chosen.has(c)) });
-    return res.json(M.signMembershipSuspension(suspension, PRIVATE_KEY_OBJ));
+    const snapshot = await ledgerQuery(r.rpc, `/${r.tenant}/members/registry`);
+    return res.json(M.signMembershipSuspension(M.buildMembershipSuspension({ snapshot, memberOf, pick: r.pick, reason: "owner" }), PRIVATE_KEY_OBJ));
   } catch (error) {
-    if (error.message === "Nothing to suspend") return res.status(404).json({ error: "None of these registrations are yours", code: "not_owner" });
+    if (error.message === "Nothing to suspend") return res.status(404).json({ error: "None of these registrations are yours, or they're already suspended", code: "not_owner" });
     if (error.message === "Too many registrations at once") return res.status(400).json({ error: error.message });
     return res.status(error.notFound ? 404 : 503).json({ error: "Registry unavailable" });
+  }
+});
+
+// POST /membership/reinstate {ledger, tenant, reinstate: [C] | keep: [C], ...proof}:
+// after the person's identity check, the gate's signature over their chosen
+// suspended devices (core protocol/registry Reinstate, tx 19), whoever or
+// whatever suspended them. The tenant's RA co-signs the same message once
+// (@shyware/sdk reconcilingAuthority, <prefix>/membership-reinstate) and the
+// device posts {type: 19, data: {reinstatement, reconciliation_signature},
+// signature}. Neither the enclave nor the RA alone reinstates a device.
+app.post("/membership/reinstate", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const r = registryRequest(req, res, "reinstate");
+  if (!r) return;
+  const memberOf = await registryPerson(req, res, r.ledger, r.tenant, { fresh: true });
+  if (!memberOf) return;
+  const M = require("./membershipPublication.cjs");
+  try {
+    const snapshot = await ledgerQuery(r.rpc, `/${r.tenant}/members/registry`);
+    const reinstatement = M.buildMembershipReinstatement({ snapshot, memberOf, pick: r.pick });
+    deviceBindings.markReinstated(r.ledger, r.tenant, reinstatement.commitments);
+    return res.json(M.signMembershipReinstatement(reinstatement, PRIVATE_KEY_OBJ));
+  } catch (error) {
+    if (error.message === "Nothing to reinstate") return res.status(404).json({ error: "None of these registrations are yours and suspended", code: "not_suspended" });
+    if (error.message === "Too many registrations at once") return res.status(400).json({ error: error.message });
+    return res.status(error.notFound ? 404 : 503).json({ error: "Registry unavailable" });
+  }
+});
+
+// -- Device memory on the registry (deviceBindings.cjs) ---------------------
+const DB_ = require("./deviceBindings.cjs");
+const DEVICE_MEMORY_KEYS = DB_.relayKeys(process.env.DEVICE_MEMORY_KEYS);
+const deviceBindings = DB_.install(db);
+function relayStatementOr(res, body, op) {
+  try { return DB_.relayStatement(DEVICE_MEMORY_KEYS, body?.statement, body?.sig, op); } catch (e) { res.status(e.status || 400).json({ error: e.message }); return null; }
+}
+
+// POST /membership/bind {ledger, tenant, commitment, key_token, key_token_sig, ...proof}
+// over OHTTP: the device ties its App Attest key (the relay's signed key
+// token) to its own registry leaf (the person's proof, as for suspending).
+// One binding per key; the relay never learns the leaf.
+app.post("/membership/bind", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const { ledger, tenant, commitment } = req.body || {};
+  const rpc = TWO_LIST_LEDGERS[ledger];
+  if (!rpc || !TENANT_ID.test(String(tenant || "")) || !/^[0-9a-f]{64}$/.test(String(commitment || ""))) return res.status(400).json({ error: "Invalid bind request" });
+  const token = relayStatementOr(res, { statement: req.body.key_token, sig: req.body.key_token_sig }, "key");
+  if (!token) return;
+  if (token.ledger !== ledger || token.tenant !== tenant) return res.status(403).json({ error: "The key token is for another app" });
+  const memberOf = await registryPerson(req, res, ledger, tenant);
+  if (!memberOf) return;
+  let snapshot;
+  try { snapshot = await ledgerQuery(rpc, `/${tenant}/members/registry`); } catch (e) { return res.status(e.notFound ? 404 : 503).json({ error: "Registry unavailable" }); }
+  const registered = (snapshot.leaves || []).includes(commitment) || (snapshot.suspended || []).includes(commitment);
+  if (!registered || !(snapshot.members || []).includes(memberOf(commitment))) return res.status(404).json({ error: "That registration isn't yours", code: "not_owner" });
+  if (!deviceBindings.bind(ledger, tenant, token.key_id, commitment)) return res.status(409).json({ error: "This key is bound to another registration", code: "already_bound" });
+  return res.json({ bound: true });
+});
+
+// POST /membership/key-status {statement, sig} (op "status"): the relay asks
+// whether a key is bound and its leaf suspended. Answers the key's state only.
+app.post("/membership/key-status", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const s = relayStatementOr(res, req.body, "status");
+  if (!s) return;
+  const rpc = TWO_LIST_LEDGERS[s.ledger];
+  const binding = deviceBindings.get(s.ledger, s.tenant, s.key_id);
+  if (!binding || !rpc) return res.json(DB_.keyStatus(null));
+  try { return res.json(DB_.keyStatus(binding, await ledgerQuery(rpc, `/${s.tenant}/members/registry`))); }
+  catch (e) { return res.status(503).json({ error: "Registry unavailable" }); }
+});
+
+// POST /membership/device-suspend {statement, sig} (op "suspend", reason
+// tripwire | fraud_metric | devicecheck): the relay's device memory tripped
+// on a key; the gate signs tx 17 for the leaf it is bound to, and the relay
+// broadcasts it. An unbound key: 404 {bound: false} (the relay keeps it
+// write-only itself).
+app.post("/membership/device-suspend", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const s = relayStatementOr(res, req.body, "suspend");
+  if (!s) return;
+  const rpc = TWO_LIST_LEDGERS[s.ledger];
+  const binding = deviceBindings.get(s.ledger, s.tenant, s.key_id);
+  if (!binding || !rpc) return res.status(404).json({ bound: false });
+  const M = require("./membershipPublication.cjs");
+  try {
+    const snapshot = await ledgerQuery(rpc, `/${s.tenant}/members/registry`);
+    return res.json({ bound: true, tx: M.signMembershipSuspension(M.buildDeviceSuspension({ snapshot, commitment: binding.commitment, reason: s.reason }), PRIVATE_KEY_OBJ) });
+  } catch (error) {
+    if (error.message === "Already suspended") return res.json({ bound: true, suspended: true });
+    if (error.message === "Not registered") return res.status(404).json({ bound: true, error: "The bound registration is gone" });
+    return res.status(503).json({ error: "Registry unavailable" });
   }
 });
 
