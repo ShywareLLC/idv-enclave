@@ -96,6 +96,11 @@ function buildMembershipRelease({ snapshot, submissions, authorityPublicKey, bea
   return { contract: CONTRACT, expected_root: snapshot.root, commitments: commitments.sort(), members: newMembers.sort() };
 }
 
+// Suspensions and reinstatements are signed over their exact JSON bytes and
+// reach the chain through the person's device, so their keys are in sorted
+// order: an app that re-encodes with sorted keys (iOS JSONSerialization
+// .sortedKeys) sends the same bytes the gate signed.
+//
 // A suspension (core protocol/registry Suspend, tx 17 v2): the chosen
 // devices stop counting until reinstated. Their commitments and their
 // registrations' identity hashes stay in both lists (count-match holds, and
@@ -119,7 +124,7 @@ function buildMembershipSuspension({ snapshot, memberOf, pick, reason = "owner" 
   const commitments = registered.filter((c) => !suspended.has(c) && members.has(memberOf(c)) && pick(c));
   if (!commitments.length) fail("Nothing to suspend");
   if (commitments.length > MAX) fail("Too many registrations at once");
-  return { contract: SUSPEND_CONTRACT, expected_root: snapshot.root, commitments: commitments.sort(), reason };
+  return { commitments: commitments.sort(), contract: SUSPEND_CONTRACT, expected_root: snapshot.root, reason };
 }
 
 // The device-memory trigger: one bound leaf, the relay's reason.
@@ -128,7 +133,7 @@ function buildDeviceSuspension({ snapshot, commitment, reason }) {
   const { suspended, registered } = registryCommitments(snapshot);
   if (suspended.has(commitment)) fail("Already suspended");
   if (!registered.includes(commitment)) fail("Not registered");
-  return { contract: SUSPEND_CONTRACT, expected_root: snapshot.root, commitments: [commitment], reason };
+  return { commitments: [commitment], contract: SUSPEND_CONTRACT, expected_root: snapshot.root, reason };
 }
 
 function signMembershipSuspension(suspension, privateKey) {
@@ -152,7 +157,7 @@ function buildMembershipReinstatement({ snapshot, memberOf, pick }) {
   const commitments = [...suspended].filter((c) => members.has(memberOf(c)) && pick(c));
   if (!commitments.length) fail("Nothing to reinstate");
   if (commitments.length > MAX) fail("Too many registrations at once");
-  return { contract: REINSTATE_CONTRACT, expected_root: snapshot.root, commitments: commitments.sort() };
+  return { commitments: commitments.sort(), contract: REINSTATE_CONTRACT, expected_root: snapshot.root };
 }
 
 function signMembershipReinstatement(reinstatement, privateKey) {

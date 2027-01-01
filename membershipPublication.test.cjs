@@ -110,11 +110,14 @@ test("suspended devices stay registered and come back only through a reinstateme
   // Already suspended: a second suspension of it is nothing.
   assert.throws(() => M.buildMembershipSuspension({ snapshot, memberOf: who("alice"), pick: (c) => c === phone, reason: "tripwire" }), /Nothing to suspend/);
 
+  const s2 = M.buildDeviceSuspension({ snapshot: { ...snapshot, leaves: [laptop, phone, bobs], suspended: [] }, commitment: laptop, reason: "fraud_metric" });
   // Only the person's own suspended devices are reinstated.
   assert.throws(() => M.buildMembershipReinstatement({ snapshot, memberOf: who("bob"), pick: () => true }), /Nothing to reinstate/);
   assert.throws(() => M.buildMembershipReinstatement({ snapshot, memberOf: who("alice"), pick: (c) => c === laptop }), /Nothing to reinstate/);
   const r = M.buildMembershipReinstatement({ snapshot, memberOf: who("alice"), pick: () => true });
   assert.deepEqual(r, { contract: M.REINSTATE_CONTRACT, expected_root: snapshot.root, commitments: [phone] });
+  assert.deepEqual(Object.keys(r), [...Object.keys(r)].sort(), "sorted keys: a re-encoding app sends the signed bytes");
+  assert.deepEqual(Object.keys(s2), [...Object.keys(s2)].sort());
 
   // The gate's half; the RA co-signs the same message, as the chain checks.
   const signed = M.signMembershipReinstatement(r, authority.privateKey);
